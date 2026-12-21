@@ -12,6 +12,9 @@ on:
       fuzz_seeds:
         description: "Seed range for the fuzzer, such as 0:300 (empty skips it)"
         required: false
+      debug_cmd:
+        description: "Shell command to run after the build, with bob on PATH"
+        required: false
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -68,3 +71,8 @@ jobs:
         with:
           name: regress
           path: ${{ runner.temp }}/regress
+      - name: Debug command
+        if: always() && github.event.inputs.debug_cmd != ''
+        run: |
+          export PATH=$PWD/bazel-bin:$PATH
+          ${{ github.event.inputs.debug_cmd }}
