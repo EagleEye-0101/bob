@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch or commit to build (default: the branch the run was started from)
+        description: "Branch or commit to build (default: the branch the run was started from)"
         required: false
       fuzz_seeds:
-        description: Seed range for the fuzzer, such as 0:300 (empty skips it)
+        description: "Seed range for the fuzzer, such as 0:300 (empty skips it)"
         required: false
 jobs:
   build:
