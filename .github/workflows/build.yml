@@ -59,7 +59,7 @@ jobs:
             python3 "$t" || exit 1
           done
       - name: Fuzz
-        if: github.event.inputs.fuzz_seeds != ''
+        if: always() && github.event.inputs.fuzz_seeds != ''
         run: |
           export BOB=$PWD/bazel-bin/bob
           python3 bench/fuzz.py run --seeds "${{ github.event.inputs.fuzz_seeds }}" --jobs 2 --minimize --out "$RUNNER_TEMP/regress"
