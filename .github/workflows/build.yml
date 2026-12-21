@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ github.event.inputs.ref || github.ref }}
       - name: Rattle at the pinned revision
         run: |
           git clone --quiet https://github.com/anthropics/rattle third_party/rattle
@@ -42,12 +42,12 @@ jobs:
           export BOB=$PWD/bazel-bin/bob
           python3 bench/fuzz.py check --expect pass bench/cases/*.pipe
       - name: Fuzz
-        if: inputs.fuzz_seeds != ''
+        if: github.event.inputs.fuzz_seeds != ''
         run: |
           export BOB=$PWD/bazel-bin/bob
-          python3 bench/fuzz.py run --seeds "${{ inputs.fuzz_seeds }}" --jobs 2 --minimize --out "$RUNNER_TEMP/regress"
+          python3 bench/fuzz.py run --seeds "${{ github.event.inputs.fuzz_seeds }}" --jobs 2 --minimize --out "$RUNNER_TEMP/regress"
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.fuzz_seeds != ''
+        if: always() && github.event.inputs.fuzz_seeds != ''
         with:
           name: regress
           path: ${{ runner.temp }}/regress
