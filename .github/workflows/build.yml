@@ -41,6 +41,21 @@ jobs:
         run: |
           export BOB=$PWD/bazel-bin/bob
           python3 bench/fuzz.py check --expect pass bench/cases/*.pipe
+      - name: Tool tests
+        run: |
+          export BOB=$PWD/bazel-bin/bob
+          python3 -m pip install --quiet numpy
+          for t in tools/mcp/test_mcp.py tools/test_resample.py tools/test_totex.py \
+                   bench/test_batch.py bench/test_empty_glb.py bench/test_glb_instances.py \
+                   bench/test_material_colors.py bench/test_photo_maps.py bench/test_check_glb.py; do
+            echo "== $t"
+            python3 "$t" || exit 1
+          done
+          cd tools/optix
+          for t in test_*.py; do
+            echo "== tools/optix/$t"
+            python3 "$t" || exit 1
+          done
       - name: Fuzz
         if: github.event.inputs.fuzz_seeds != ''
         run: |
