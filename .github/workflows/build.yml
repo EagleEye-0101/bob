@@ -5,12 +5,21 @@ on:
   push:
     branches: ["**"]
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit to build (default: the branch the run was started from)
+        required: false
+      fuzz_seeds:
+        description: Seed range for the fuzzer, such as 0:300 (empty skips it)
+        required: false
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - name: Rattle at the pinned revision
         run: |
           git clone --quiet https://github.com/anthropics/rattle third_party/rattle
@@ -21,7 +30,6 @@ jobs:
           git fetch --quiet --depth=1 https://github.com/Bndrwe/bob rattle-compiler
           git show FETCH_HEAD:rattle-bootstrap/rattle-linux-x86_64.xz | xz -d > third_party/rattle/rattle/build/rattle
           chmod +x third_party/rattle/rattle/build/rattle
-          third_party/rattle/rattle/build/rattle --version || true
       - uses: bazelbuild/setup-bazelisk@v3
       - name: Build
         run: bazel build //:bob
@@ -33,3 +41,13 @@ jobs:
         run: |
           export BOB=$PWD/bazel-bin/bob
           python3 bench/fuzz.py check --expect pass bench/cases/*.pipe
+      - name: Fuzz
+        if: inputs.fuzz_seeds != ''
+        run: |
+          export BOB=$PWD/bazel-bin/bob
+          python3 bench/fuzz.py run --seeds "${{ inputs.fuzz_seeds }}" --jobs 2 --minimize --out "$RUNNER_TEMP/regress"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.fuzz_seeds != ''
+        with:
+          name: regress
+          path: ${{ runner.temp }}/regress
