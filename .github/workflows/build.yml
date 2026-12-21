@@ -46,7 +46,7 @@ jobs:
       - name: Tool tests
         run: |
           export BOB=$PWD/bazel-bin/bob
-          python3 -m pip install --quiet numpy
+          python3 -m pip install --quiet numpy Pillow
           for t in tools/mcp/test_mcp.py tools/test_resample.py tools/test_totex.py \
                    bench/test_batch.py bench/test_empty_glb.py bench/test_glb_instances.py \
                    bench/test_material_colors.py bench/test_photo_maps.py bench/test_check_glb.py; do
