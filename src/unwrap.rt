@@ -132,7 +132,7 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
     let mut loc_of: Vec<u32> = filled(nt, NONE);
     let mut corner_uv: Vec<V3> = filled(nt.times(3), V3::zero());
     let mut piece_of: Vec<u32> = filled(nt, NONE);
-    let mut boxes: Vec<[Real; 4]> = Vec::new();
+    let mut boxes: Vec<[Real; 5]> = Vec::new();
     let mut todo: Vec<Vec<u32>> = tri_of;
     let mut stamp = 0u32;
     let mut steps = 0;
@@ -146,14 +146,19 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
             None => return Err(st("unwrap: the part is too tangled to lay flat")),
         };
         stamp = stamp.plus(1);
-        let mut bbox = [rl(0.0); 4];
+        let mut bbox = [rl(0.0); 5];
         let kind = island_step(&piece, &ts, &vs, &mut seam, &twin, &mut vmap, &mut vstamp, stamp, &mut loop_of, &mut loc_of, &mut corner_uv, &mut bbox)?;
         if kind == 0 {
             let id = boxes.len();
+            let mut a3 = rl(0.0);
             for t in &piece {
                 (*piece_of.at_mut(*t as usize)) = id as u32;
+                a3 += tri_area(&vs, &ts, *t as usize);
             }
-            boxes.put(bbox);
+            // The box in a common texel density: the UVs scaled so their area is
+            // as the part's is.
+            let k = (a3 / fmax(bbox[4], rl(1e-30))).sqrt();
+            boxes.put([bbox[0], bbox[1], bbox[2] * k, bbox[3] * k, k]);
         } else if kind == 2 {
             // The map folded: cut the piece in two, or every triangle apart.
             let mut comps: Vec<Vec<u32>> = Vec::new();
@@ -222,7 +227,7 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
                 let p = (*corner_uv.at(t.times(3).plus(k)));
                 let b = (*boxes.at(s as usize));
                 let o = (*off.at(s as usize));
-                out.put(v3((p.x - b[0] + o.x) * scale, (p.y - b[1] + o.y) * scale, rl(1.0)));
+                out.put(v3(((p.x - b[0]) * b[4] + o.x) * scale, ((p.y - b[1]) * b[4] + o.y) * scale, rl(1.0)));
             }
             k += 1;
         }
@@ -462,7 +467,7 @@ fn path_from(lt: &Vec<[u32; 3]>, prev: &Vec<u32>, src: u32, dst: u32) -> Option<
 /// One step of a piece: its box when it lays flat, or a cut made (0 flat,
 /// 1 cut, 2 folded, to be cut more by the caller).
 #[inline(never)]
-fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Vec<bool>, twin: &Vec<u32>, vmap: &mut Vec<u32>, vstamp: &mut Vec<u32>, stamp: u32, loop_of: &mut Vec<u32>, loc_of: &mut Vec<u32>, corner_uv: &mut Vec<V3>, bbox: &mut [Real; 4]) -> Result<u8, String> {
+fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Vec<bool>, twin: &Vec<u32>, vmap: &mut Vec<u32>, vstamp: &mut Vec<u32>, stamp: u32, loop_of: &mut Vec<u32>, loc_of: &mut Vec<u32>, corner_uv: &mut Vec<V3>, bbox: &mut [Real; 5]) -> Result<u8, String> {
     let nf = piece.len();
     // The piece's own triangles and vertices, numbered from 0.
     let mut lt: Vec<[u32; 3]> = room(nf);
@@ -508,6 +513,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
         let n = ring.len();
         let step = if n / 8 < 1 { 1 } else { n / 8 };
         let ks = [n / 2, 3 * n / 8, 5 * n / 8, n / 4];
+        let mut uvs: Vec<V3> = Vec::new();
         let mut got = false;
         let mut i = 0;
         while i < n && !got {
@@ -515,35 +521,62 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
             while ki < 4 && !got {
                 let j = (i + ks[ki]) % n;
                 if (*ring.at(i)) != (*ring.at(j)) {
-                    let (uvs, flips) = lscm(&lt, &pos, &ring, i, j)?;
-                    if flips == 0 {
-                        got = true;
-                        // The box of the piece, and its UVs out.
-                        let mut mm = [rl(1e300), rl(1e300), rl(-1e300), rl(-1e300)];
-                        for f in 0..nf {
-                            let t = (*tri0.at(f)) as usize;
-                            let mut k = 0;
-                            while k < 3 {
-                                let p = (*uvs.at((*lt.at(f))[k] as usize));
-                                (*corner_uv.at_mut(t.times(3).plus(k))) = v3(p.x, p.y, rl(1.0));
-                                mm[0] = fmin(mm[0], p.x);
-                                mm[1] = fmin(mm[1], p.y);
-                                mm[2] = fmax(mm[2], p.x);
-                                mm[3] = fmax(mm[3], p.y);
-                                k += 1;
-                            }
+                    let lr = lscm(&lt, &pos, &ring, i, j);
+                    if let Ok((cand, flips)) = lr {
+                        if flips == 0 {
+                            uvs = cand;
+                            got = true;
                         }
-                        bbox[0] = mm[0];
-                        bbox[1] = mm[1];
-                        bbox[2] = mm[2] - mm[0];
-                        bbox[3] = mm[3] - mm[1];
                     }
                 }
                 ki += 1;
             }
             i += step;
         }
+        if !got {
+            // No pin pair works: the circle map, which cannot fold.
+            let tuv = tutte(&lt, &pos, &ring, seam, twin, &tri0, loc_of);
+            let mut flips = 0u32;
+            for f in 0..nf {
+                let (i0, i1, i2) = ((*lt.at(f))[0], (*lt.at(f))[1], (*lt.at(f))[2]);
+                let (q0, q1, q2) = ((*tuv.at(i0 as usize)), (*tuv.at(i1 as usize)), (*tuv.at(i2 as usize)));
+                let a2 = (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
+                if !(a2 > rl(0.0)) {
+                    flips += 1;
+                }
+            }
+            if flips == 0 {
+                uvs = tuv;
+                got = true;
+            } else {
+                discard(tuv);
+            }
+        }
         if got {
+            // The box of the piece, and its UVs out.
+            let mut mm = [rl(1e300), rl(1e300), rl(-1e300), rl(-1e300), rl(0.0)];
+            for f in 0..nf {
+                let t = (*tri0.at(f)) as usize;
+                let (i0, i1, i2) = ((*lt.at(f))[0] as usize, (*lt.at(f))[1] as usize, (*lt.at(f))[2] as usize);
+                let (q0, q1, q2) = ((*uvs.at(i0)), (*uvs.at(i1)), (*uvs.at(i2)));
+                mm[4] += ((q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y)) * 0.5;
+                let qs = [q0, q1, q2];
+                let mut k = 0;
+                while k < 3 {
+                    let p = qs[k];
+                    (*corner_uv.at_mut(t.times(3).plus(k))) = v3(p.x, p.y, rl(1.0));
+                    mm[0] = fmin(mm[0], p.x);
+                    mm[1] = fmin(mm[1], p.y);
+                    mm[2] = fmax(mm[2], p.x);
+                    mm[3] = fmax(mm[3], p.y);
+                    k += 1;
+                }
+            }
+            bbox[0] = mm[0];
+            bbox[1] = mm[1];
+            bbox[2] = mm[2] - mm[0];
+            bbox[3] = mm[3] - mm[1];
+            bbox[4] = mm[4];
             return Ok(0);
         }
         return Ok(2);
@@ -973,15 +1006,188 @@ fn dotv(a: &Vec<Real>, b: &Vec<Real>) -> Real {
     s
 }
 
-/// Places the boxes, tallest first, a row at a time in a unit width; gives
-/// where each goes and the scale that fits them all in the unit square.
+/// The area of triangle `t`.
 #[inline(never)]
-fn pack(boxes: &Vec<[Real; 4]>, margin: Real) -> (Vec<V3>, Real) {
+fn tri_area(vs: &Vec<V3>, ts: &Vec<[u32; 3]>, t: usize) -> Real {
+    let c = *ts.at(t);
+    (*vs.at(c[1] as usize)).sub(*vs.at(c[0] as usize)).cross((*vs.at(c[2] as usize)).sub(*vs.at(c[0] as usize))).len() * 0.5
+}
+
+/// A map of the disk that cannot fold: the border on a circle, the inside
+/// harmonic with mean value weights (Tutte, Floater).
+#[inline(never)]
+fn tutte(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, tri0: &Vec<u32>, loc_of: &Vec<u32>) -> Vec<V3> {
+    let n = pos.len();
+    let nf = lt.len();
+    let m = ring.len();
+    let mut uv: Vec<V3> = filled(n, V3::zero());
+    let mut placed: Vec<bool> = filled(n, false);
+    let mut total = rl(0.0);
+    for i in 0..m {
+        let a = (*ring.at(i)) as usize;
+        let b = (*ring.at((i + 1) % m)) as usize;
+        total += (*pos.at(a)).sub(*pos.at(b)).len();
+    }
+    total = fmax(total, rl(1e-30));
+    // The border on the circle, by its length.
+    let mut acc = rl(0.0);
+    for i in 0..m {
+        let v = (*ring.at(i)) as usize;
+        if !(*placed.at(v)) {
+            (*placed.at_mut(v)) = true;
+            let t = acc / total * 2.0 * PI;
+            (*uv.at_mut(v)) = v3(t.cos(), t.sin(), rl(0.0));
+        }
+        let b = (*ring.at((i + 1) % m)) as usize;
+        acc += (*pos.at(v)).sub(*pos.at(b)).len();
+    }
+    // tan(theta / 2) at the vertex each half-edge starts from.
+    let mut ta: Vec<Real> = filled(nf.times(3), rl(0.0));
+    for f in 0..nf {
+        let mut k = 0;
+        while k < 3 {
+            let i = (*lt.at(f))[k] as usize;
+            let a = (*pos.at((*lt.at(f))[(k + 1) % 3] as usize)).sub(*pos.at(i));
+            let c = (*pos.at((*lt.at(f))[(k + 2) % 3] as usize)).sub(*pos.at(i));
+            let la = a.len();
+            let lc = c.len();
+            let cr = a.cross(c).len();
+            (*ta.at_mut(f.times(3).plus(k))) = cr / fmax(la * lc + a.dot(c), rl(1e-30));
+            k += 1;
+        }
+    }
+    // Mean value weights of each one-ring, only within the piece.
+    let mut nbr: Vec<Vec<u32>> = lists(n);
+    let mut wts: Vec<Vec<Real>> = Vec::new();
+    for _ in 0..n {
+        wts.put(Vec::new());
+    }
+    for f in 0..nf {
+        let mut k = 0;
+        while k < 3 {
+            let h = f.times(3).plus(k);
+            let g = (*tri0.at(f)) as usize * 3 + k;
+            let i = (*lt.at(f))[k] as usize;
+            let j = (*lt.at(f))[(k + 1) % 3] as usize;
+            let tw = (*twin.at(g));
+            let mut w = (*ta.at(h));
+            if tw != NONE && !*seam.at(g) {
+                let l2 = (*loc_of.at(tw as usize / 3)) as usize * 3 + tw as usize % 3;
+                w += (*ta.at(l2));
+            }
+            w /= fmax((*pos.at(i)).sub(*pos.at(j)).len(), rl(1e-30));
+            nbr.at_mut(i).put(j as u32);
+            wts.at_mut(i).put(w);
+            k += 1;
+        }
+    }
+    discard(ta);
+    let mut interior: Vec<u32> = Vec::new();
+    for v in 0..n {
+        if !(*placed.at(v)) {
+            interior.put(v as u32);
+        }
+    }
+    let ni = interior.len();
+    let mut idx: Vec<u32> = filled(n, NONE);
+    for i in 0..ni {
+        (*idx.at_mut((*interior.at(i)) as usize)) = i as u32;
+    }
+    let mut diag: Vec<Real> = filled(ni, rl(0.0));
+    for i in 0..ni {
+        let v = (*interior.at(i)) as usize;
+        for w in wts.at(v) {
+            (*diag.at_mut(i)) += *w;
+        }
+    }
+    let cu = harmonic(&nbr, &wts, &idx, &diag, &interior, &uv, 0);
+    let cv = harmonic(&nbr, &wts, &idx, &diag, &interior, &uv, 1);
+    for i in 0..ni {
+        let v = (*interior.at(i)) as usize;
+        let (a, b) = ((*cu.at(i)), (*cv.at(i)));
+        (*uv.at_mut(v)) = v3(a, b, rl(0.0));
+    }
+    uv
+}
+
+/// The inside values of coordinate `kk` (0: u, 1: v) by conjugate gradients
+/// on the weighted Laplacian, the border's values moved to the right side.
+#[inline(never)]
+fn harmonic(nbr: &Vec<Vec<u32>>, wts: &Vec<Vec<Real>>, idx: &Vec<u32>, diag: &Vec<Real>, interior: &Vec<u32>, uv: &Vec<V3>, kk: usize) -> Vec<Real> {
+    let ni = interior.len();
+    let mut b: Vec<Real> = filled(ni, rl(0.0));
+    for i in 0..ni {
+        let v = (*interior.at(i)) as usize;
+        let ns = nbr.at(v);
+        let ws = wts.at(v);
+        let mut j = 0;
+        while j < ns.len() {
+            let t = (*ns.at(j)) as usize;
+            if (*idx.at(t)) == NONE {
+                let q = (*uv.at(t));
+                (*b.at_mut(i)) += (*ws.at(j)) * (if kk == 0 { q.x } else { q.y });
+            }
+            j += 1;
+        }
+    }
+    let mut x: Vec<Real> = filled(ni, rl(0.0));
+    let mut r: Vec<Real> = b.clone();
+    let mut p: Vec<Real> = b.clone();
+    let mut rs = dotv(&r, &r);
+    let bb = fmax(rs, rl(1e-300));
+    let mut it = 0;
+    let mut go = true;
+    while it < 4000 && rs > bb * 1e-20 && go {
+        let mut ap: Vec<Real> = filled(ni, rl(0.0));
+        for i in 0..ni {
+            let v = (*interior.at(i)) as usize;
+            let ns = nbr.at(v);
+            let ws = wts.at(v);
+            let mut sum = (*diag.at(i)) * (*p.at(i));
+            let mut j = 0;
+            while j < ns.len() {
+                let ti = (*idx.at((*ns.at(j)) as usize));
+                if ti != NONE {
+                    sum -= (*ws.at(j)) * (*p.at(ti as usize));
+                }
+                j += 1;
+            }
+            (*ap.at_mut(i)) = sum;
+        }
+        let pap = dotv(&p, &ap);
+        if pap > rl(0.0) {
+            let alpha = rs / pap;
+            for j in 0..ni {
+                (*x.at_mut(j)) += alpha * (*p.at(j));
+                (*r.at_mut(j)) -= alpha * (*ap.at(j));
+            }
+            let rs2 = dotv(&r, &r);
+            let beta = rs2 / rs;
+            for j in 0..ni {
+                let rj = (*r.at(j));
+                (*p.at_mut(j)) = rj + beta * (*p.at(j));
+            }
+            rs = rs2;
+            it += 1;
+        } else {
+            go = false;
+        }
+    }
+    x
+}
+
+/// Places the boxes, tallest first, a row at a time in a square-ish width;
+/// gives where each goes and the scale that fits them all in the unit square.
+#[inline(never)]
+fn pack(boxes: &Vec<[Real; 5]>, margin: Real) -> (Vec<V3>, Real) {
     let n = boxes.len();
     let mut keys: Vec<u64> = room(n);
+    let mut total = rl(0.0);
     for b in boxes {
         keys.put(fkey(b[3]));
+        total += (b[2] + margin) * (b[3] + margin);
     }
+    let width = fmax(total.sqrt(), rl(1e-30));
     let ord = sort_order(&keys);
     let mut off: Vec<V3> = filled(n, V3::zero());
     let (mut x, mut y, mut row) = (rl(0.0), rl(0.0), rl(0.0));
@@ -991,7 +1197,7 @@ fn pack(boxes: &Vec<[Real; 4]>, margin: Real) -> (Vec<V3>, Real) {
         i -= 1;
         let s = (*ord.at(i));
         let b = (*boxes.at(s));
-        if x > rl(0.0) && x + b[2] > rl(1.0) {
+        if x > rl(0.0) && x + b[2] > width {
             x = rl(0.0);
             y += row + margin;
             row = rl(0.0);
