@@ -48,6 +48,67 @@ def accessor(js, binary, idx):
     return out
 
 
+def uv_area(a, b, c):
+    return ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2
+
+
+def tri_area(p, q, r):
+    u = [q[i] - p[i] for i in range(3)]
+    v = [r[i] - p[i] for i in range(3)]
+    cr = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    return 0.5 * (cr[0] ** 2 + cr[1] ** 2 + cr[2] ** 2) ** 0.5
+
+
+class Union:
+    def __init__(self, n):
+        self.p = list(range(n))
+
+    def find(self, i):
+        while self.p[i] != i:
+            self.p[i] = self.p[self.p[i]]
+            i = self.p[i]
+        return i
+
+    def join(self, a, b):
+        (ra, rb) = (self.find(a), self.find(b))
+        if ra != rb:
+            self.p[rb] = ra
+
+    def groups(self, n):
+        out = {}
+        for i in range(n):
+            out.setdefault(self.find(i), []).append(i)
+        return list(out.values())
+
+
+class Mapped:
+    """A GLB part: its position and UV triangles, by index."""
+
+    def __init__(self, pos, uv, idx):
+        self.pos = pos
+        self.uv = uv
+        self.tris = [tuple(idx[t:t + 3]) for t in range(0, len(idx), 3)]
+
+    def uv_tri(self, t):
+        return [self.uv[i] for i in self.tris[t]]
+
+    def pos_tri(self, t):
+        return [self.pos[i] for i in self.tris[t]]
+
+    def charts(self):
+        """Triangles grouped by shared UV edges, and the edge to triangles map."""
+        edge_tris = {}
+        for ti, tri in enumerate(self.tris):
+            for k in range(3):
+                a, b = tri[k], tri[(k + 1) % 3]
+                edge_tris.setdefault((min(a, b), max(a, b)), []).append(ti)
+        u = Union(len(self.tris))
+        for ts in edge_tris.values():
+            for t in ts[1:]:
+                u.join(ts[0], t)
+        return u.groups(len(self.tris)), edge_tris
+
+
 class Unwrap(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -63,24 +124,29 @@ class Unwrap(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return read_glb(glb)
 
-    def check(self, expr):
-        """Exports `expr` and checks its UV triangle mesh; returns the UVs."""
+    def mesh(self, expr):
         js, binary = self.export(expr)
         prim = js["meshes"][0]["primitives"][0]
-        self.assertIn("TEXCOORD_0", prim["attributes"], "no UVs exported")
-        uv = accessor(js, binary, prim["attributes"]["TEXCOORD_0"])
+        attrs = prim["attributes"]
+        pos = accessor(js, binary, attrs["POSITION"])
+        uv = accessor(js, binary, attrs["TEXCOORD_0"]) if "TEXCOORD_0" in attrs else None
         idx = accessor(js, binary, prim["indices"])
-        self.assertEqual(len(idx) % 3, 0)
-        self.assertGreater(len(idx), 0)
+        return Mapped(pos, uv, idx)
+
+    def check(self, expr):
+        """Exports `expr` and checks its UV triangle mesh; returns the UVs."""
+        m = self.mesh(expr)
+        self.assertIsNotNone(m.uv, "no UVs exported")
+        uv = m.uv
         for (u, v) in uv:
             self.assertGreaterEqual(u, -EPS, f"u {u} out of [0, 1]")
             self.assertLessEqual(u, 1 + EPS, f"u {u} out of [0, 1]")
             self.assertGreaterEqual(v, -EPS, f"v {v} out of [0, 1]")
             self.assertLessEqual(v, 1 + EPS, f"v {v} out of [0, 1]")
         pos = neg = flat = 0
-        for t in range(0, len(idx), 3):
-            a, b, c = uv[idx[t]], uv[idx[t + 1]], uv[idx[t + 2]]
-            area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+        for t in range(len(m.tris)):
+            a, b, c = m.uv_tri(t)
+            area = uv_area(a, b, c)
             if area > 1e-12:
                 pos += 1
             elif area < -1e-12:
@@ -88,6 +154,7 @@ class Unwrap(unittest.TestCase):
             else:
                 flat += 1
         self.assertEqual(flat, 0, f"{flat} triangles are flat in UV")
+        # The exporter turns v around, so all are one way round, not necessarily positive.
         self.assertTrue(pos == 0 or neg == 0, f"mixed UV orientation: {pos} one way, {neg} the other")
         return uv
 
@@ -135,6 +202,114 @@ class Unwrap(unittest.TestCase):
         self.assertEqual(len(ra), len(rb))
         worst = max(max(abs(p[0] - q[0]), abs(p[1] - q[1])) for p, q in zip(ra, rb))
         self.assertLess(worst, 1e-6, f"UVs differ by {worst} after a move")
+
+    def test_geometry_unchanged(self):
+        # unwrap only adds UVs: every triangle is where it was.
+        def triangles(expr):
+            m = self.mesh(expr)
+            return sorted(tuple(sorted(tuple(round(c, 9) for c in m.pos[i]) for i in tri)) for tri in m.tris)
+        self.assertEqual(triangles("cyl(0.5, 1)"), triangles("cyl(0.5, 1) | unwrap()"))
+
+    def test_islands_are_disks(self):
+        # Every UV island is a disk: one face, V - E + F = 1, and one border loop.
+        for expr in ("torus(0.5, 0.2) | unwrap()", "cyl(0.5, 1) | unwrap()", "sphere(1) | unwrap()"):
+            m = self.mesh(expr)
+            charts, edge_tris = m.charts()
+            for group in charts:
+                verts, edges = set(), set()
+                for ti in group:
+                    tri = m.tris[ti]
+                    for k in range(3):
+                        verts.add(tri[k])
+                        a, b = tri[k], tri[(k + 1) % 3]
+                        edges.add((min(a, b), max(a, b)))
+                chi = len(verts) - len(edges) + len(group)
+                self.assertEqual(chi, 1, f"{expr}: an island has V-E+F={chi}, not 1")
+                border = [e for e in edges if len(edge_tris[e]) == 1]
+                self.assertGreater(len(border), 0, f"{expr}: an island has no border")
+                # One loop: every border vertex has exactly two border edges,
+                # and they are all one walk.
+                nbr = {}
+                for (a, b) in border:
+                    nbr.setdefault(a, []).append(b)
+                    nbr.setdefault(b, []).append(a)
+                for v, ns in nbr.items():
+                    self.assertEqual(len(ns), 2, f"{expr}: border vertex {v} has {len(ns)} border edges")
+                # All one walk: the border graph has one component.
+                seen, comp = set(), 0
+                for start in nbr:
+                    if start in seen:
+                        continue
+                    comp += 1
+                    stack = [start]
+                    while stack:
+                        v = stack.pop()
+                        if v in seen:
+                            continue
+                        seen.add(v)
+                        stack.extend(nbr[v])
+                self.assertEqual(comp, 1, f"{expr}: the border is {comp} loops")
+
+    def test_uv_continuity(self):
+        # Where two triangles share an edge and a chart, their UVs on it agree.
+        m = self.mesh("torus(0.5, 0.2) | unwrap()")
+        chart, _ = m.charts()
+        of = {}
+        for ci, group in enumerate(chart):
+            for ti in group:
+                of[ti] = ci
+        pos_edge = {}
+        for ti, tri in enumerate(m.tris):
+            for k in range(3):
+                pa, pb = m.pos[tri[k]], m.pos[tri[(k + 1) % 3]]
+                key = (min(pa, pb), max(pa, pb))
+                pos_edge.setdefault(key, []).append(ti)
+        for key, ts in pos_edge.items():
+            if len(ts) == 2 and of[ts[0]] == of[ts[1]]:
+                (a, b) = key
+                def uv_of(t, p):
+                    tri = m.tris[t]
+                    for k in range(3):
+                        if m.pos[tri[k]] == p:
+                            return m.uv[tri[k]]
+                    raise AssertionError(f"{p} not in {[m.pos[i] for i in tri]} of tri {t} key {key} tris {ts}")
+                (u0, u1) = (uv_of(ts[0], a), uv_of(ts[0], b))
+                (v0, v1) = (uv_of(ts[1], a), uv_of(ts[1], b))
+                worst = max(abs(u0[0] - v0[0]), abs(u0[1] - v0[1]), abs(u1[0] - v1[0]), abs(u1[1] - v1[1]))
+                self.assertLess(worst, 1e-6, f"a chart is cut at {key}")
+
+    def test_texel_density(self):
+        # Every island covers the same share of the picture for its area: a
+        # congruent face is the same size in UV, whatever its island.
+        m = self.mesh("torus(0.5, 0.2, segs=24) | unwrap(angle=10)")
+        charts, _ = m.charts()
+        dens = []
+        for group in charts:
+            a2 = sum(abs(uv_area(*m.uv_tri(ti))) for ti in group)
+            a3 = sum(tri_area(*m.pos_tri(ti)) for ti in group)
+            dens.append(a2 / a3)
+        self.assertGreater(min(dens), 0)
+        self.assertLess(max(dens) / min(dens), 1.01, f"texel density varies: {min(dens)} .. {max(dens)}")
+
+    def test_margin_separates(self):
+        m = self.mesh("box(1, 1, 1) | unwrap(margin=0.05)")
+        charts, _ = m.charts()
+        self.assertEqual(len(charts), 6)
+        boxes = []
+        for group in charts:
+            us = [m.uv[i][0] for ti in group for i in m.tris[ti]]
+            vs = [m.uv[i][1] for ti in group for i in m.tris[ti]]
+            boxes.append((min(us), min(vs), max(us), max(vs)))
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i], boxes[j]
+                gap = max(b[0] - a[2], a[0] - b[2], b[1] - a[3], a[1] - b[3])
+                self.assertGreater(gap, 0, f"islands {i} and {j} touch")
+
+    def test_packing_spans(self):
+        # The pieces are scaled to fill the square in its longer direction.
+        m = self.mesh("torus(0.5, 0.2) | unwrap()")
+        self.assertAlmostEqual(max(max(u for u, v in m.uv), max(v for u, v in m.uv)), 1, delta=1e-5)
 
     def test_bad_margin(self):
         pipe = self.dir / "t.pipe"

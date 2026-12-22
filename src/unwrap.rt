@@ -515,7 +515,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
                 if (*ring.at(i)) != (*ring.at(j)) {
                     let lr = lscm(&lt, &pos, &ring, i, j);
                     if let Ok((cand, flips)) = lr {
-                        if flips == 0 {
+                        if flips == 0 && ring_simple(&cand, &ring) {
                             uvs = cand;
                             got = true;
                         }
@@ -536,7 +536,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
                     flips += 1;
                 }
             }
-            if flips == 0 {
+            if flips == 0 && ring_simple(&tuv, &ring) {
                 uvs = tuv;
                 got = true;
             } else {
@@ -1003,6 +1003,74 @@ fn sliver(q0: V3, q1: V3, q2: V3) -> bool {
     let a2 = (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
     let e2 = fmax(fmax(q1.sub(q0).len2(), q2.sub(q1).len2()), q0.sub(q2).len2());
     !(a2 > e2 * rl(1e-6))
+}
+
+/// Which side of the line pq the point r falls on: positive one way, negative
+/// the other, zero on it.
+#[inline(never)]
+fn side(p: V3, q: V3, r: V3) -> Real {
+    (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+}
+
+/// Whether r is on the segment pq.
+#[inline(never)]
+fn on_seg(p: V3, q: V3, r: V3) -> bool {
+    side(p, q, r) == rl(0.0) && r.x >= fmin(p.x, q.x) && r.x <= fmax(p.x, q.x) && r.y >= fmin(p.y, q.y) && r.y <= fmax(p.y, q.y)
+}
+
+/// Whether p and q are of opposite signs, neither zero.
+#[inline(never)]
+fn across(p: Real, q: Real) -> bool {
+    (p > rl(0.0) && q < rl(0.0)) || (p < rl(0.0) && q > rl(0.0))
+}
+
+/// Whether the segments ab and cd meet anywhere: crossing, touching, or along
+/// each other.
+#[inline(never)]
+fn seg_meet(a: V3, b: V3, c: V3, d: V3) -> bool {
+    let (o1, o2) = (side(a, b, c), side(a, b, d));
+    let (o3, o4) = (side(c, d, a), side(c, d, b));
+    if across(o1, o2) && across(o3, o4) {
+        return true;
+    }
+    on_seg(a, b, c) || on_seg(a, b, d) || on_seg(c, d, a) || on_seg(c, d, b)
+}
+
+/// Whether the border ring, as `uvs` maps it, is a simple closed polygon: no
+/// edge of no length, and no two edges meeting but where the walk joins them.
+/// It is a necessary part of a map that does not fold onto itself, which the
+/// triangles alone do not show: a collapsed map keeps their shapes and only
+/// pinches the border. Long rings are taken as they are, the check being
+/// quadratic.
+#[inline(never)]
+fn ring_simple(uvs: &Vec<V3>, ring: &Vec<u32>) -> bool {
+    let m = ring.len();
+    if m < 3 {
+        return false;
+    }
+    if m > 512 {
+        return true;
+    }
+    for i in 0..m {
+        let a = (*uvs.at((*ring.at(i)) as usize));
+        let b = (*uvs.at((*ring.at((i + 1) % m)) as usize));
+        if !(a.sub(b).len2() > rl(0.0)) {
+            return false;
+        }
+        let mut j = i + 2;
+        while j < m {
+            // The edges 0 and m - 1 meet at the walk's join.
+            if !(i == 0 && j == m - 1) {
+                let c = (*uvs.at((*ring.at(j)) as usize));
+                let d = (*uvs.at((*ring.at((j + 1) % m)) as usize));
+                if seg_meet(a, b, c, d) {
+                    return false;
+                }
+            }
+            j += 1;
+        }
+    }
+    true
 }
 
 /// The area of triangle `t`.
