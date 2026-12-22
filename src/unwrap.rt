@@ -356,6 +356,9 @@ fn mark(seam: &mut Vec<bool>, twin: &Vec<u32>, tri0: &Vec<u32>, h: u32, on: bool
 #[inline(never)]
 fn border(tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, loop_of: &mut Vec<u32>) -> Result<usize, String> {
     let total = tri0.len().times(3);
+    for l in 0..total {
+        (*loop_of.at_mut((*tri0.at(l / 3)) as usize * 3 + l % 3)) = NONE;
+    }
     let mut loops = 0usize;
     for l in 0..total {
         let h = (*tri0.at(l / 3)) as usize * 3 + l % 3;
