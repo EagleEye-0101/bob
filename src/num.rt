@@ -1,0 +1,478 @@
+// Numbers to and from decimal text, by whole-number arithmetic: the standard library's tables of
+// powers of ten and the code around them would be 20 KB of the binary.
+
+use crate::at::cold::{At, AtMut};
+use crate::conv::Strict;
+use crate::math::Put;
+use crate::real::rl;
+use crate::text::{is, lower, Piece};
+
+/// A whole number of any size: 32 bits a place, the lowest first, no zeros on top.
+#[derive(Drop)]
+struct Big(Vec<u32>);
+
+impl Big {
+    /// `n * k^times`.
+    #[inline(never)]
+    fn new(n: u64, k: u64, times: i32) -> Big {
+        let mut b = Big(Vec::new());
+        b.scale(1, n >> 32);
+        b.scale(1 << 32, n & 0xffff_ffff);
+        let mut i = 0;
+        while i < times {
+            b.scale(k, 0);
+            i += 1;
+        }
+        b
+    }
+
+    /// Makes it `self * k + c`, for `k` up to 2^32 and `c` below that.
+    #[inline(never)]
+    fn scale(&mut self, k: u64, c: u64) {
+        let mut c = c;
+        for x in self.0.iter_mut() {
+            let v = (*x as u64).wrapping_mul(k).wrapping_add(c);
+            *x = (v & 0xffff_ffff) as u32;
+            c = v >> 32;
+        }
+        if c > 0 {
+            self.0.put((c & 0xffff_ffff) as u32);
+        }
+    }
+
+    #[inline(never)]
+    fn bits(&self) -> i32 {
+        match self.0.last() {
+            Some(x) => ((self.0.len() & 0xffff) as i32 * 32).wrapping_sub(x.leading_zeros() as i32),
+            None => 0,
+        }
+    }
+
+    #[inline(always)]
+    fn limb(&self, i: usize) -> i64 {
+        match self.0.get(i) {
+            Some(x) => *x as i64,
+            None => 0,
+        }
+    }
+
+    /// Takes `b` off, and says whether that fits. If it doesn't, nothing changes.
+    #[inline(never)]
+    fn take(&mut self, b: &Big) -> bool {
+        if sign(self, b, false) < 0 {
+            return false;
+        }
+        let mut low = 0i64;
+        let mut i = 0;
+        while i < self.0.len() {
+            let v = (self.limb(i).wrapping_sub(b.limb(i))).wrapping_add(low);
+            (*self.0.at_mut(i)) = (v & 0xffff_ffff) as u32;
+            low = v >> 63;
+            i += 1;
+        }
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+        true
+    }
+}
+
+/// The sign of `a - b`, or of `2a - b`.
+#[inline(never)]
+fn sign(a: &Big, b: &Big, twice: bool) -> i64 {
+    let mut i = a.0.len().max(b.0.len());
+    let mut d = 0i64;
+    while i > 0 {
+        i -= 1;
+        let x = a.limb(i);
+        d = (d.wrapping_mul(1 << 32).wrapping_add(x).wrapping_add(if twice { x } else { 0 })).wrapping_sub(b.limb(i));
+        // The places below add less than 2 and take off less than 1.
+        if d > 0 {
+            return 1;
+        }
+        if d < -1 {
+            return -1;
+        }
+    }
+    d
+}
+
+/// `m` and `e` of a finite `x = m * 2^e` that isn't below 0.
+#[inline(never)]
+fn parts(x: f64) -> (u64, i32) {
+    let b = x.to_bits();
+    let (m, e) = (b & 0xf_ffff_ffff_ffff, ((b >> 52) & 0x7ff) as i32);
+    if e == 0 { (m, -1074) } else { (m | 0x10_0000_0000_0000, e - 1075) }
+}
+
+/// The shortest digits that read back as `x > 0`, and of those the closest to it: `(d, p)` for
+/// `d * 10^p`.
+#[inline(never)]
+fn shortest(x: f64) -> (u64, i32) {
+    let (m, e) = parts(x);
+    let even = m & 1 == 0;
+    // In quarters of 2^e: half the way to the next number up is 2, and down it may be 1.
+    let below = if m == 0x10_0000_0000_0000 { 1u64 } else { 2 };
+    let mut p = 0i32;
+    let mut d = 0u64;
+    if e <= 0 && e > -122 {
+        // The whole part, then the digits of the fraction `r / 2^s`.
+        let s = ((2 - e) & 127) as u32;
+        let one = 1u128 << s;
+        let mut r = (m as u128) << 2;
+        // What a quarter of 2^e has become.
+        let mut t = 1u128;
+        loop {
+            d = d.wrapping_mul(10).wrapping_add(((r >> s) & 0xffff_ffff_ffff_ffff) as u64);
+            r = r & one.wrapping_sub(1);
+            let hi = t << 1;
+            let (lo, up) = (if below == 1 { t } else { hi }, r.wrapping_add(hi));
+            let (low, high) = (r < lo || even && r == lo, up > one || even && up == one);
+            if low || high {
+                let near = r.wrapping_add(r) >= one;
+                return (if high && (near || !low) { d.wrapping_add(1) } else { d }, p);
+            }
+            r = r.wrapping_mul(10);
+            t = t.wrapping_mul(10);
+            p = p.wrapping_sub(1);
+        }
+    }
+    // The same with whole numbers of any size, from the first digit of a number over 1.
+    let mut r = Big::new(m << 2, 2, e);
+    let mut one = Big::new(4, 2, e.wrapping_neg());
+    let mut lo = Big::new(below, 2, e);
+    let mut hi = Big::new(2, 2, e);
+    while sign(&r, &one, false) >= 0 {
+        one.scale(10, 0);
+        p = p.wrapping_add(1);
+    }
+    loop {
+        let l = sign(&r, &lo, false);
+        // `r + hi - one`: `hi` is `lo`, or twice that.
+        let mut rest = Big(one.0.clone());
+        rest.take(&r);
+        let h = sign(&hi, &rest, false);
+        let (low, high) = (l < 0 || even && l == 0, h > 0 || even && h == 0);
+        if low || high {
+            let near = sign(&r, &one, true) >= 0;
+            return (if high && (near || !low) { d.wrapping_add(1) } else { d }, p);
+        }
+        r.scale(10, 0);
+        lo.scale(10, 0);
+        hi.scale(10, 0);
+        d = d.wrapping_mul(10);
+        while r.take(&one) {
+            d = d.wrapping_add(1);
+        }
+        p = p.wrapping_sub(1);
+    }
+}
+
+/// Writes `n`, with zeros in front up to `width` places.
+#[inline(never)]
+pub fn put_digits(n: u64, width: usize, out: &mut String) {
+    let mut buf = [b'0'; 20];
+    let (mut v, mut i) = (n, 20usize);
+    while v > 0 || 20usize.minus(i) < width && i > 0 {
+        i = i.minus(1);
+        (*buf.at_mut(i)) = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if let Some(b) = buf.get(i..) {
+        out.push_str(std::str::from_utf8(b).unwrap_or(""));
+    }
+}
+
+/// `x` as `{}` writes it: shortest round-trip digits, `inf` / `-inf` / `NaN`.
+#[inline(never)]
+pub fn put_f64(x: f64, out: &mut String) {
+    let bits = x.to_bits();
+    let a = bits & 0x7fff_ffff_ffff_ffff;
+    if a > 0x7ff0_0000_0000_0000 {
+        put!(*out, "NaN");
+        return;
+    }
+    if bits != a {
+        put!(*out, '-');
+    }
+    if a == 0x7ff0_0000_0000_0000 {
+        put!(*out, "inf");
+        return;
+    }
+    if a == 0 {
+        put!(*out, '0');
+        return;
+    }
+    let (d, p) = shortest(f64::from_bits(a));
+    if p >= 0 {
+        put_digits(d, 1, out);
+        let mut i = 0;
+        while i < p {
+            put!(*out, '0');
+            i += 1;
+        }
+        return;
+    }
+    // The places after the point, of which the last 19 at most have digits.
+    let n = p.unsigned_abs() as usize;
+    let mut cut = 1u64;
+    let mut i = 0;
+    while i < n && i < 19 {
+        cut = cut.wrapping_mul(10);
+        i += 1;
+    }
+    put_digits(d.over(cut), 1, out);
+    put!(*out, '.');
+    while i < n {
+        put!(*out, '0');
+        i += 1;
+    }
+    put_digits(d.modulo(cut), n.min(19), out);
+}
+
+/// `x` with `prec` digits after the point, up to 19, as `{:.prec}` writes it (ties to even).
+#[inline(never)]
+pub fn put_fixed(x: f64, prec: usize, out: &mut String) {
+    if !x.is_finite() {
+        return put_f64(x, out);
+    }
+    if x.is_sign_negative() {
+        put!(*out, '-');
+    }
+    let (m, e) = parts(x.abs());
+    if e > 0 {
+        // A whole number of more than 53 bits: its digits, from the last.
+        let mut n = Big::new(m, 2, e);
+        let mut digits = Vec::new();
+        while !n.0.is_empty() {
+            let mut left = 0u64;
+            for x in n.0.iter_mut().rev() {
+                let v = left << 32 | *x as u64;
+                *x = ((v / 10) & 0xffff_ffff) as u32;
+                left = v % 10;
+            }
+            while n.0.last() == Some(&0) {
+                n.0.pop();
+            }
+            digits.put(b'0' + (left & 15) as u8);
+        }
+        for c in digits.iter().rev() {
+            put!(*out, *c as char);
+        }
+    }
+    let (mut whole, mut part) = (0u64, 0u64);
+    if e <= 0 && e > -128 {
+        let s = e.unsigned_abs();
+        let one = 1u128 << s;
+        whole = (((m as u128) >> s) & 0xffff_ffff_ffff_ffff) as u64;
+        let mut r = (m as u128) & one.wrapping_sub(1);
+        let mut top = 1u64;
+        let mut i = 0;
+        while i < prec {
+            r = r.wrapping_mul(10);
+            part = part.wrapping_mul(10).wrapping_add(((r >> s) & 15) as u64);
+            r = r & one.wrapping_sub(1);
+            top = top.wrapping_mul(10);
+            i += 1;
+        }
+        let twice = r.wrapping_add(r);
+        let last = if prec == 0 { whole } else { part };
+        if twice > one || twice == one && last & 1 == 1 {
+            part = part.wrapping_add(1);
+            if part == top {
+                part = 0;
+                whole = whole.wrapping_add(1);
+            }
+        }
+    }
+    if e <= 0 {
+        put_digits(whole, 1, out);
+    }
+    if prec > 0 {
+        put!(*out, '.');
+        put_digits(part, prec, out);
+    }
+}
+
+/// `q * 2^e` to the nearest number, the even one if there are two; `more` says it is a little
+/// more than that, for a `q` from 2^55 up.
+#[inline(never)]
+fn nearest(q: u128, more: bool, e: i32) -> f64 {
+    let (mut q, mut e, mut more) = (q, e, more);
+    while q >> 54 == 0 && q > 0 {
+        q <<= 1;
+        e = e.wrapping_sub(1);
+    }
+    // Two bits more than a number holds. One near 0 holds fewer.
+    while q >> 55 > 0 || e < -1076 && q > 0 {
+        more = more || q & 1 == 1;
+        q >>= 1;
+        e = e.wrapping_add(1);
+    }
+    let mut m = (q >> 2) as u64;
+    let tail = q & 3;
+    if tail > 2 || tail == 2 && (more || m & 1 == 1) {
+        m = m.wrapping_add(1);
+    }
+    if m >> 53 == 1 {
+        m >>= 1;
+        e = e.wrapping_add(1);
+    }
+    if m >> 52 == 0 {
+        return f64::from_bits(m);
+    }
+    let up = e.wrapping_add(1076);
+    if up >= 2046 {
+        return f64::INFINITY;
+    }
+    f64::from_bits((((up & 0x7ff) as u64) << 52).wrapping_add(m))
+}
+
+/// The nearest number to `d * 10^e` for at most 19 digits and a small `e`.
+#[inline(never)]
+fn scaled(d: u64, e: i32) -> f64 {
+    let n = e.unsigned_abs();
+    let mut i = 0;
+    if d <= 0x20_0000_0000_0000 && n <= 22 {
+        // Both are exact, so the one operation rounds right.
+        let mut p = rl(1.0);
+        while i < n {
+            p = p * rl(10.0);
+            i += 1;
+        }
+        return if e < 0 { (rl(d as f64) / p).0 } else { (rl(d as f64) * p).0 };
+    }
+    let mut p = 1u64;
+    while i < n {
+        p = p.wrapping_mul(5);
+        i += 1;
+    }
+    let p = p as u128;
+    if e >= 0 {
+        return nearest((d as u128).wrapping_mul(p), false, e);
+    }
+    let s = d.leading_zeros() + 63;
+    let q = (d as u128) << s;
+    nearest(q.over(p), q.modulo(p) > 0, e.wrapping_sub(s as i32))
+}
+
+/// Decimal text to the nearest number, as `parse::<f64>` reads it.
+#[inline(never)]
+pub fn parse_f64(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    let c = byte(b, 0);
+    let mut i = if c == b'-' || c == b'+' { 1usize } else { 0 };
+    // The digits from the first that isn't 0, also as a number while they fit, and the power
+    // of ten that they are to be multiplied by.
+    let mut digits = Vec::new();
+    let (mut d, mut e, mut any, mut dot) = (0u64, 0i32, false, false);
+    loop {
+        let c = byte(b, i);
+        if c == b'.' && !dot {
+            dot = true;
+        } else if c >= b'0' && c <= b'9' {
+            any = true;
+            let v = (c - b'0') as u64;
+            if digits.len() < 800 {
+                if v > 0 || !digits.is_empty() {
+                    digits.put(v);
+                    d = d.wrapping_mul(10).wrapping_add(v);
+                }
+                e = e.wrapping_sub(dot as i32);
+            } else {
+                // Too far down to matter, but for not being 0.
+                if v > 0 {
+                    (*digits.at_mut(799)) = 1;
+                }
+                e = e.wrapping_add(!dot as i32);
+            }
+        } else {
+            break;
+        }
+        i = i.wrapping_add(1);
+    }
+    let mut x = 0.0;
+    if any {
+        if byte(b, i) | 32 == b'e' {
+            i = i.wrapping_add(1);
+            let c = byte(b, i);
+            if c == b'-' || c == b'+' {
+                i = i.wrapping_add(1);
+            }
+            let (from, mut n) = (i, 0i32);
+            while byte(b, i) >= b'0' && byte(b, i) <= b'9' {
+                if n < 100_000_000 {
+                    n = n.wrapping_mul(10).wrapping_add((byte(b, i) & 15) as i32);
+                }
+                i = i.wrapping_add(1);
+            }
+            if i == from {
+                return None;
+            }
+            e = if c == b'-' { e.wrapping_sub(n) } else { e.wrapping_add(n) };
+        }
+        if i != b.len() {
+            return None;
+        }
+        let n = digits.len();
+        let size = e.wrapping_add((n & 1023) as i32);
+        if n > 0 && size > 310 {
+            x = f64::INFINITY;
+        } else if n > 0 && size > -330 {
+            x = if n <= 19 && e >= -27 && e <= 27 { scaled(d, e) } else { exact(&digits, e) };
+        }
+    } else {
+        let w = lower(s.get(i..).unwrap_or(""));
+        x = if is(&w, "nan") {
+            f64::NAN
+        } else if is(&w, "inf") || is(&w, "infinity") {
+            f64::INFINITY
+        } else {
+            return None;
+        };
+    }
+    Some(if c == b'-' { -x } else { x })
+}
+
+/// The nearest number to any digits times `10^e`.
+#[inline(never)]
+fn exact(digits: &Vec<u64>, e: i32) -> f64 {
+    let mut a = Big(Vec::new());
+    for v in digits {
+        a.scale(10, *v);
+    }
+    let mut i = 0;
+    while i < e {
+        a.scale(10, 0);
+        i += 1;
+    }
+    let mut b = Big::new(1, 10, e.wrapping_neg());
+    // `a / b` between 1/2 and 2, then its first 64 bits.
+    let k = b.bits().wrapping_sub(a.bits());
+    let mut i = 0;
+    while i < k {
+        a.scale(2, 0);
+        i += 1;
+    }
+    let mut i = 0;
+    while i > k {
+        b.scale(2, 0);
+        i -= 1;
+    }
+    let mut q = 0u64;
+    let mut i = 0;
+    while i < 64 {
+        q = q << 1 | a.take(&b) as u64;
+        a.scale(2, 0);
+        i += 1;
+    }
+    nearest(q as u128, !a.0.is_empty(), (-63i32).wrapping_sub(k))
+}
+
+#[inline(always)]
+fn byte(b: &[u8], i: usize) -> u8 {
+    match b.get(i) {
+        Some(c) => *c,
+        None => 0,
+    }
+}

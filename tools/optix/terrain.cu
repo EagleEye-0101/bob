@@ -121,11 +121,22 @@ extern "C" __global__ void terrain_quads(Grid s, const double *v, unsigned *tris
     // Vertices are row-major, but Bob emits the faces one column at a time.
     unsigned q = column * s.ny + a / w;
     unsigned face[] = {a, b, b + w, a + w};
-    if (classify(v, face, 4, normal(v, face, 4)) != Convex) special[1 + atomicAdd(special, 1u)] = q;
-    tris[6 * q] = a;
-    tris[6 * q + 1] = b;
-    tris[6 * q + 2] = b + w;
-    tris[6 * q + 3] = a;
-    tris[6 * q + 4] = b + w;
-    tris[6 * q + 5] = a + w;
+    bool flip = false;
+    if (classify(v, face, 4, normal(v, face, 4)) != Convex) {
+        special[1 + atomicAdd(special, 1u)] = q;
+    } else if (column < s.nx) {
+        // Match warped_quad in src/mesh.rt on the top grid. Each cell owns
+        // both diagonals. The walls and underside are planar.
+        Point p0 = get(v, a), p1 = get(v, b), p3 = get(v, a + w);
+        Point d02 = get(v, b + w) - p0, d13 = p3 - p1;
+        double l02 = dot(d02, d02), l13 = dot(d13, d13);
+        double e = sqrt(l02) + sqrt(l13);
+        flip = l13 < l02 && fabs(dot(p1 - p0, cross(d02, p3 - p0))) > 1e-6 * e * e * e;
+    }
+    tris[6 * q]     = flip ? b : a;
+    tris[6 * q + 1] = flip ? b + w : b;
+    tris[6 * q + 2] = flip ? a + w : b + w;
+    tris[6 * q + 3] = flip ? b : a;
+    tris[6 * q + 4] = flip ? a + w : b + w;
+    tris[6 * q + 5] = flip ? a : a + w;
 }

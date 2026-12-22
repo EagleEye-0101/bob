@@ -1,5 +1,6 @@
 #!/bin/sh
-# Installs Bob, its agent skill and its MCP server (tools/mcp/bob-mcp.py).
+# Installs Bob, its agent skill, its MCP server (tools/mcp/bob-mcp.py) and `bob-live`, the live
+# preview in a browser (tools/live).
 #   Linux x86-64: the native binary.
 #   macOS (Intel or Apple Silicon) and other Linux CPUs: the same binary, run through Docker
 #   (Docker Desktop, OrbStack or Colima), because Bob's compiler only targets x86-64 Linux.
@@ -19,6 +20,7 @@ get() { curl -fsSL -o "$1" "$URL" 2>/dev/null || curl -fsSL -o "$1" "$DIST"; }
 SKILL_URL="${BOB_SKILL_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/skills/bob/SKILL.md}"
 SKILL_DIR="${BOB_SKILL_DIR:-$HOME/.claude/skills/bob}"
 MCP_URL="${BOB_MCP_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/tools/mcp/bob-mcp.py}"
+LIVE_URL="${BOB_LIVE_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/tools/live}"
 SRC_URL="${BOB_SRC_URL:-https://github.com/bndrwe/bob/archive/refs/heads/main.tar.gz}"
 NATIVE="${BOB_NATIVE:-auto}"
 # The native build's prerequisites: an arm64 Rust toolchain, Xcode's clang, patch, arm64 Python.
@@ -42,6 +44,7 @@ native() {
 has_docker() { command -v docker >/dev/null 2>&1; }
 mkdir -p "$BIN" "$SKILL_DIR"
 curl -fsSL -o "$SKILL_DIR/SKILL.md" "$SKILL_URL"
+curl -fsSL -o "$SKILL_DIR/scenes.md" "${SKILL_URL%/*}/scenes.md" || echo "scenes.md of the skill was not downloaded" >&2
 # Where Bob runs: linux (the binary itself), native (built here) or docker.
 case "$(uname -s)-$(uname -m)" in
 Linux-x86_64 | Linux-amd64) MODE=linux ;;
@@ -99,7 +102,12 @@ native) ;;
 #!/bin/sh
 # Runs Bob's Linux binary in a small container. Files under your home folder and the
 # current folder are visible to it at the same paths. --init lets Ctrl-C stop a run.
-D=$(cd "$(dirname "$0")" && pwd)
+P=$0  # follow links to it; older macOS has no readlink -f
+while [ -L "$P" ]; do
+    L=$(readlink "$P")
+    case $L in /*) P=$L ;; *) P=$(dirname "$P")/$L ;; esac
+done
+D=$(cd "$(dirname "$P")" && pwd)
 set -- -v "$HOME:$HOME" -w "$PWD" @IMG@ @RUN@/usr/local/bin/bob "$@"
 case "$PWD/" in "$HOME"/*) ;; *) set -- -v "$PWD:$PWD" "$@" ;; esac
 exec docker run --rm -i --init -u "$(id -u):$(id -g)" -e HOME="$HOME" \
@@ -112,11 +120,32 @@ esac
 V=$("$BIN/bob" version)
 # The MCP server is optional: a failed download does not stop the install.
 if curl -fsSL -o "$BIN/bob-mcp.py" "$MCP_URL"; then chmod +x "$BIN/bob-mcp.py"; else rm -f "$BIN/bob-mcp.py"; fi
+# So is the live preview, which uses the MCP server's file to find and run bob.
+if [ -f "$BIN/bob-mcp.py" ] && curl -fsSL -o "$BIN/bob-live.py" "$LIVE_URL/bob-live.py" &&
+    curl -fsSL -o "$BIN/bob-live.html" "$LIVE_URL/bob-live.html"; then
+    cat >"$BIN/bob-live" <<'SHIM'
+#!/bin/sh
+# Live preview of a Bob script in the browser: bob-live scene.pipe
+P=$0  # follow links to it; older macOS has no readlink -f
+while [ -L "$P" ]; do
+    L=$(readlink "$P")
+    case $L in /*) P=$L ;; *) P=$(dirname "$P")/$L ;; esac
+done
+D=$(cd "$(dirname "$P")" && pwd)
+[ -n "${BOB:-}" ] || BOB="$D/bob"
+export BOB
+exec python3 "$D/bob-live.py" "$@"
+SHIM
+    chmod +x "$BIN/bob-live"
+else
+    rm -f "$BIN/bob-live" "$BIN/bob-live.py" "$BIN/bob-live.html"
+fi
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "Add $BIN to your PATH, e.g.: echo 'export PATH=\"$BIN:\$PATH\"' >> ~/.profile" ;; esac
 echo "$V installed in $BIN, skill in $SKILL_DIR/SKILL.md. Next: bob spec"
 if [ -f "$BIN/bob-mcp.py" ]; then
     PY=$(command -v python3 || echo python3)
-    command -v python3 >/dev/null 2>&1 || echo "The MCP server needs Python 3; install it first."
+    command -v python3 >/dev/null 2>&1 || echo "The MCP server and bob-live need Python 3; install it first."
     echo "MCP (optional): claude mcp add -s user bob -e BOB=\"$BIN/bob\" -- \"$PY\" \"$BIN/bob-mcp.py\""
     echo "  other clients: https://github.com/bndrwe/bob/blob/main/tools/mcp/README.md"
 fi
+if [ -f "$BIN/bob-live" ]; then echo "Live 3D preview: bob-live scene.pipe"; fi

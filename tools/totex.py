@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Converts a photo (JPEG, PNG, anything PIL reads) into the Radiance .hdr texture Bob reads
-for mat(texture=, rough_tex=, bump_tex=).
+for mat(texture=, rough_tex=, bump_tex=, clearcoat_tex=).
 
     tools/totex.py in.jpg out.hdr [--max 1024] [--linear]
 
 Colour photos are sRGB and get decoded to linear light; pass --linear for data maps
-(roughness, bump/height) so their values pass through unchanged. --max caps the longer side.
+(roughness, bump/height, clearcoat weight) so their values pass through unchanged. --max caps the longer side.
 """
 import array
 import math

@@ -1,3 +1,3 @@
-# handmade case: bevel_sharp_cylinder; bevel(sharp) on a smooth-sided z prism uses the rim rules (Sculta volume 2.872 on this 24-sided cylinder); bevel(all) is left out, as Sculta's also bevels the facet edges
+# handmade case: bevel_sharp_cylinder; bevel(sharp) on a smooth-sided z prism uses the rim rules (Sculta volume 2.872 on this 24-sided cylinder); bevel(all) is left out: Bob holds it to the same rules, Sculta cuts the wall only half a facet wide, a thin wedge (bench/test_convex_bevel.py)
 # check: all *
 p = cyl(1, 1, segs=24) | bevel(sharp, 0.2)

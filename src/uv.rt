@@ -1,0 +1,475 @@
+// Image coordinates (UVs) of loaded meshes, and the PNG pictures that go on them.
+//
+// A part carries its UVs in `More::uv`, as the triangles they came on: the three corners of
+// each, which move along with the part, then the (u, v, 1) of each corner, zero where the file gave
+// none. The operations on faces need not know of them. What is drawn or exported looks its corners
+// up on those triangles, so cuts, bevels and joins leave the picture where it was.
+
+use crate::at::cold::{At, AtMut, Span};
+use crate::conv::{Strict, ToF64, ToU32};
+use crate::csg::{tri_box, Grid};
+use crate::lang::point_tri_dist;
+use crate::export::{adler, DBASE, DEXT, LBASE, LEXT};
+use crate::math::*;
+use crate::mesh::*;
+use crate::rig::Bind;
+use std::sync::Arc;
+
+#[inline(never)]
+fn get(x: &[V3], i: usize) -> V3 {
+    x.get(i).copied().unwrap_or(V3::zero())
+}
+
+/// Three vectors from `x[i]` on.
+#[inline(never)]
+pub fn three(x: &[V3], i: usize) -> [V3; 3] {
+    [get(x, i), get(x, i.plus(1)), get(x, i.plus(2))]
+}
+
+/// The corners of triangle `c`.
+#[inline(never)]
+fn corners(vs: &[V3], c: &[u32; 3]) -> [V3; 3] {
+    [get(vs, c[0] as usize), get(vs, c[1] as usize), get(vs, c[2] as usize)]
+}
+
+#[inline(never)]
+fn three_more(out: &mut Vec<V3>, p: [V3; 3]) {
+    out.put(p[0]);
+    out.put(p[1]);
+    out.put(p[2]);
+}
+
+/// The sum of the three `x` weighed by `w`.
+#[inline(never)]
+fn mix(x: &[V3; 3], w: V3) -> V3 {
+    x[0].mul(w.x).add(x[1].mul(w.y)).add(x[2].mul(w.z))
+}
+
+impl Mesh {
+    /// Before the part's points move: puts the UVs on its triangles as they are, with the numbers of
+    /// the corners in place of the points.
+    #[inline(never)]
+    pub fn hold(&mut self) {
+        if !self.mat.uv().is_empty() {
+            let mut out = Vec::new();
+            self.soup(&mut out);
+            let ts = self.tri_mesh().1;
+            for (i, p) in out.iter_mut().enumerate() {
+                if i % 6 < 3 {
+                    *p = V3::splat(rl(ts.at(i / 6)[i % 3].f64()));
+                }
+            }
+            self.mat.set(None, out);
+        }
+    }
+
+    /// After `hold`: takes the UVs to where the points are now. With `b`, that is how bind() bent it.
+    #[inline(never)]
+    pub fn drape(&mut self, b: Option<Arc<Bind>>) {
+        let mut out = Vec::new();
+        if !self.mat.uv().is_empty() {
+            let vs = self.tri_mesh().0;
+            for (i, p) in self.mat.uv().iter().enumerate() {
+                out.put(if i % 6 < 3 { get(&vs, p.x.to_usize()) } else { *p });
+            }
+        } else if b.is_none() {
+            return;
+        }
+        self.mat.set(b, out);
+    }
+
+    /// Adds the part's triangles to `out` as `More::uv` has them.
+    #[inline(never)]
+    pub fn soup(&self, out: &mut Vec<V3>) {
+        let s = self.mat.uv();
+        let (vs, ts) = self.tri_mesh();
+        let mut g = Grid::new(Vec::new());
+        let mut near = Near { s, g: &mut g, eps: rl(0.0) };
+        // Most triangles are the ones the UVs came on, in the same order; others are searched for.
+        let mut j = 0usize;
+        for c in &ts {
+            let at = out.len();
+            three_more(out, corners(&vs, c));
+            if s.is_empty() || same(s, j, out, at) {
+                three_more(out, three(s, j.plus(3)));
+            } else {
+                j = near.look(at, out);
+            }
+            j = j.plus(6);
+        }
+        discard(near);
+        discard(g);
+        discard(vs);
+    }
+
+    /// The (u, v, 1) of each corner of each of the part's triangles, zero where it has none; empty for
+    /// a part without UVs.
+    #[inline(never)]
+    pub fn uvs(&self) -> Vec<V3> {
+        let (mut all, mut out) = (Vec::new(), Vec::new());
+        if !self.mat.uv().is_empty() {
+            self.soup(&mut all);
+            for (i, t) in all.iter().enumerate() {
+                if i % 6 > 2 {
+                    out.put(*t);
+                }
+            }
+        }
+        out
+    }
+
+    /// Takes the UVs of `b`, which is about to join the part. Where one of the two has none, its
+    /// triangles say so.
+    #[inline(never)]
+    pub fn uv_with(&mut self, b: &Mesh) {
+        if !self.mat.uv().is_empty() || !b.mat.uv().is_empty() {
+            let mut out = Vec::new();
+            self.soup(&mut out);
+            b.soup(&mut out);
+            self.mat.set(None, out);
+        }
+    }
+}
+
+/// Whether the triangles at `s[j]` and `out[at]` are one.
+#[inline(never)]
+fn same(s: &[V3], j: usize, out: &[V3], at: usize) -> bool {
+    (at..out.len()).all(|i| s.get(j.plus(i.minus(at))) == out.get(i))
+}
+
+/// Finds the triangle of `s`, as `More::uv` has them, at a point.
+#[derive(Drop)]
+struct Near<'a> {
+    s: &'a [V3],
+    g: &'a mut Grid,
+    /// Loading welds points up to a millionth of the size apart. 0 before the first search.
+    eps: Real,
+}
+
+impl<'a> Near<'a> {
+    #[inline(never)]
+    fn start(&mut self) {
+        let mut boxes = Vec::new();
+        let mut i = 0usize;
+        while i < self.s.len() {
+            let p = three(self.s, i);
+            boxes.put(tri_box(p[0], p[1], p[2]));
+            i = i.plus(6);
+        }
+        *self.g = Grid::new(boxes);
+        self.eps = fmax(self.g.size.len() * 2e-6, rl(1e-300));
+    }
+
+    /// The (u, v) at `q` if triangle `j` went on that far.
+    #[inline(never)]
+    fn on(&self, j: usize, q: V3) -> V3 {
+        let p = three(self.s, j);
+        let (e, f, d) = (p[1].sub(p[0]), p[2].sub(p[0]), q.sub(p[0]));
+        let m = e.cross(f);
+        let m = m.mul(1.0 / fmax(m.len2(), rl(1e-300)));
+        let (v, w) = (d.cross(f).dot(m), e.cross(d).dot(m));
+        mix(&three(self.s, j.plus(3)), v3(1.0 - v - w, v, w))
+    }
+
+    /// The triangle nearest to `q`.
+    #[inline(never)]
+    fn at(&mut self, q: V3) -> usize {
+        if self.eps == rl(0.0) {
+            self.start();
+        }
+        let (mut pad, mut got) = (self.eps, Vec::new());
+        let mut best = (rl(1e300), 0);
+        // In the end the pad reaches across the part.
+        while best.0 > pad && pad < rl(1e300) {
+            self.g.query(q, q, pad, &mut got);
+            for j in &got {
+                let j = (*j as usize).times(6);
+                let p = three(self.s, j);
+                let d = point_tri_dist(q, p[0], p[1], p[2]);
+                if d < best.0 {
+                    best = (d, j);
+                }
+            }
+            pad = pad * 4.0;
+        }
+        best.1
+    }
+
+    /// Adds the (u, v) of the corners at `out[at]` to `out`. Gives the place in `s` they were found at.
+    #[inline(never)]
+    fn look(&mut self, at: usize, out: &mut Vec<V3>) -> usize {
+        let mid = mix(&three(out, at), V3::splat(rl(1.0 / 3.0)));
+        let j = self.at(mid);
+        let t = self.on(j, mid);
+        for i in at..out.len() {
+            let q = get(out, i);
+            // Seen from just inside the triangle, a corner on a seam is on the right side of it.
+            let i = self.at(q.lerp(mid, rl(0.02)));
+            let (o, far) = (self.on(i, q), self.on(j, q));
+            // One that is on another piece of the picture goes with the middle.
+            let o = if o.sub(far).len2() > far.sub(t).len2() * 4.0 + 1e-18 { far } else { o };
+            let k = rl(1e7);
+            out.put(v3((o.x * k).round() / k, (o.y * k).round() / k, o.z));
+        }
+        j
+    }
+}
+
+/// Adds the triangles of face `f`, with their points and the UVs that `g` gives it of `vt`, to `out`.
+#[inline(never)]
+pub fn face(f: &Vec<u32>, g: &Vec<u32>, vs: &Vec<V3>, vt: &Vec<V3>, out: &mut Vec<V3>) {
+    let ok = f.len() == g.len() && g.iter().all(|i| (*i as usize) < vt.len());
+    for i in 0..f.len().saturating_sub(2).times(6) {
+        // A fan: corners 0, k + 1 and k + 2.
+        let c = if i % 3 == 0 { 0 } else { (i / 6).plus(i % 3) };
+        out.put(if i % 6 < 3 { get(vs, *f.at(c) as usize) } else if ok { get(vt, *g.at(c) as usize) } else { V3::zero() });
+    }
+}
+
+// ------------------------------------------------------------------ PNG
+
+/// The byte at `i`, or 0 past the end.
+#[inline(never)]
+pub fn byte(b: &[u8], i: usize) -> usize {
+    match b.get(i) {
+        Some(c) => *c as usize,
+        None => 0,
+    }
+}
+
+/// The number at `i`, high byte first.
+#[inline(never)]
+fn be(b: &[u8], i: usize) -> usize {
+    (0..4usize).fold(0usize, |n, k| n.times(256).plus(byte(b, i.plus(k))))
+}
+
+/// `n` bits of `b` from bit `i` on, the first the lowest.
+#[inline(never)]
+fn bits(b: &[u8], i: &mut usize, n: usize) -> usize {
+    let (mut v, mut k) = (0usize, n);
+    while k > 0 {
+        k -= 1;
+        let at = i.plus(k);
+        v = v.times(2).plus(byte(b, at / 8) >> (at % 8) & 1);
+    }
+    *i = i.plus(n);
+    v
+}
+
+/// Adds a Huffman code to `out`, whose symbols have the lengths `lens`: how many symbols have each
+/// length, then the symbols in order.
+#[inline(never)]
+fn code(lens: &[u8], out: &mut Vec<u32>) {
+    for l in 0..16u8 {
+        out.put(lens.iter().filter(|x| **x == l && l > 0).count().u32());
+    }
+    for l in 1..16u8 {
+        for (i, x) in lens.iter().enumerate() {
+            if *x == l {
+                out.put(i.u32());
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn pick(x: &[u32], i: usize) -> usize {
+    x.get(i).map_or(999, |x| *x as usize)
+}
+
+/// The next symbol of `b` by the code at `c[at]`, or 999 for bits that are none.
+#[inline(never)]
+fn symbol(c: &[u32], at: usize, b: &[u8], i: &mut usize) -> usize {
+    let (mut code, mut first, mut from) = (0usize, 0usize, at.plus(16));
+    for l in at..at.plus(16) {
+        let n = pick(c, l);
+        if code < first.plus(n) {
+            return pick(c, from.plus(code).saturating_sub(first));
+        }
+        from = from.plus(n);
+        first = first.plus(n).times(2);
+        code = code.times(2).plus(bits(b, i, 1));
+    }
+    999
+}
+
+/// Unpacks `size` bytes of zlib data (RFC 1950, 1951). Broken data gives other bytes, or fewer.
+#[inline(never)]
+pub fn inflate(b: &[u8], size: usize) -> Vec<u8> {
+    let (mut out, mut lens, mut c) = (Vec::new(), Vec::new(), Vec::new());
+    let mut i = 16usize;
+    let more = |i: usize, out: &Vec<u8>| out.len() < size && i / 8 <= b.len();
+    while more(i, &out) {
+        let kind = bits(b, &mut i, 3) / 2;
+        if kind == 0 {
+            i = i.plus(7) / 8 * 8;
+            for _ in 0..bits(b, &mut i, 32) & 65535 {
+                out.put((bits(b, &mut i, 8) & 255) as u8);
+            }
+            continue;
+        }
+        let (mut nl, mut all) = (288usize, 320usize);
+        lens.clear();
+        if kind == 1 {
+            while lens.len() < all {
+                let k = lens.len();
+                lens.put(if k < 144 { 8 } else if k < 256 { 9 } else if k < 280 { 7 } else if k < 288 { 8 } else { 5 });
+            }
+        } else {
+            nl = bits(b, &mut i, 5).plus(257);
+            all = bits(b, &mut i, 5).plus(1).plus(nl);
+            let n = bits(b, &mut i, 4).plus(4);
+            // The lengths of the code for the lengths: where each is.
+            for k in b"\x03\x11\x0f\x0d\x0b\x09\x07\x05\x04\x06\x08\x0a\x0c\x0e\x10\x12\x00\x01\x02" {
+                let k = *k as usize;
+                lens.put(if k < n { (bits(b, &mut i.plus(k.times(3)), 3) & 7) as u8 } else { 0 });
+            }
+            i = i.plus(n.times(3));
+            c.clear();
+            code(&lens, &mut c);
+            lens.clear();
+            while lens.len() < all {
+                let s = symbol(&c, 0, b, &mut i);
+                let n = if s < 16 { 1 } else if s == 16 { bits(b, &mut i, 2).plus(3) } else if s == 17 { bits(b, &mut i, 3).plus(3) } else { bits(b, &mut i, 7).plus(11) };
+                let v = if s < 16 { (s & 15) as u8 } else if s == 16 { lens.last().copied().unwrap_or(0) } else { 0 };
+                for _ in 0..n {
+                    lens.put(v);
+                }
+            }
+        }
+        c.clear();
+        code(lens.span(0, nl), &mut c);
+        let far = c.len();
+        code(lens.span(nl, all), &mut c);
+        while more(i, &out) {
+            let s = symbol(&c, 0, b, &mut i);
+            if s < 256 {
+                out.put((s & 255) as u8);
+            } else if s == 256 || s > 285 {
+                break;
+            } else {
+                let n = pick(&LBASE, s.minus(257)).plus(bits(b, &mut i, pick(&LEXT, s.minus(257))));
+                let s = symbol(&c, far, b, &mut i);
+                let back = pick(&DBASE, s).plus(bits(b, &mut i, pick(&DEXT, s) & 15));
+                for _ in 0..n {
+                    out.put((byte(&out, out.len().wrapping_sub(back)) & 255) as u8);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A PNG picture of 8 or 16 bits a channel, not interlaced, without its alpha. `srgb` turns its values
+/// from sRGB into linear light.
+#[inline(never)]
+pub fn decode_png(b: &[u8], srgb: bool) -> Option<(usize, usize, Vec<V3>)> {
+    let (w, h, kind, size) = (be(b, 16), be(b, 20), byte(b, 25), byte(b, 24) / 8);
+    let ch = byte(b"\x01\x00\x03\x01\x02\x00\x04", kind);
+    let bpp = ch.times(size);
+    let row = w.times(bpp).plus(1);
+    let (mut z, mut pal, mut i) = (Vec::new(), 0, 8usize);
+    while i < b.len() {
+        let (n, tag) = (be(b, i), be(b, i.plus(4)));
+        i = i.plus(8);
+        if tag == 0x49444154 {
+            for k in 0..n.min(b.len()) {
+                z.put((byte(b, i.plus(k)) & 255) as u8);
+            }
+        } else if tag == 0x504c5445 {
+            pal = i;
+        }
+        i = i.plus(n).plus(4);
+    }
+    let mut d = inflate(&z, row.saturating_mul(h));
+    let mut px = Vec::new();
+    // At the end is a sum of all the data.
+    if bpp > 0 && byte(b, 24) == size.times(8) && size < 3 && byte(b, 28) == 0 && w > 0 && h > 0 && d.len() == row.saturating_mul(h) && adler(&d) as usize == be(&z, z.len().saturating_sub(4)) {
+        unfilter(&mut d, row, bpp);
+        let k = if ch < 3 { 0 } else { size };
+        for i in 0..w.times(h) {
+            let at = row.times(i.over(w)).plus(1).plus(i.modulo(w).times(bpp));
+            let c = if kind == 3 { rgb(b, pal.plus(byte(&d, at).times(3)), 1) } else { rgb(&d, at, k) };
+            px.put(if srgb { crate::lang::lin(c) } else { c });
+        }
+    }
+    if px.is_empty() { None } else { Some((w, h, px)) }
+}
+
+/// The colour whose parts are `k` bytes apart from `at` on.
+#[inline(never)]
+fn rgb(x: &[u8], at: usize, k: usize) -> V3 {
+    let c = |i: usize| rl(byte(x, at.plus(k.times(i))).f64()) / 255.0;
+    v3(c(0), c(1), c(2))
+}
+
+/// Undoes the filters of rows of `row` bytes, the first of which says which.
+#[inline(never)]
+fn unfilter(d: &mut Vec<u8>, row: usize, bpp: usize) {
+    for i in 0..d.len() {
+        let x = i.modulo(row);
+        if x == 0 {
+            continue;
+        }
+        // The bytes to the left, above, and above that; those of no row are past the end.
+        let left = if x > bpp { bpp } else { d.len().plus(row) };
+        let f = byte(d, i.minus(x));
+        let (a, u, c) = (byte(d, i.wrapping_sub(left)), byte(d, i.wrapping_sub(row)), byte(d, i.wrapping_sub(row).wrapping_sub(left)));
+        let (p, q, s) = (u.abs_diff(c), a.abs_diff(c), a.plus(u).abs_diff(c.times(2)));
+        let v = if f == 0 { 0 } else if f == 1 { a } else if f == 2 { u } else if f == 3 { a.plus(u) / 2 } else if p <= q && p <= s { a } else if q <= s { u } else { c };
+        *d.at_mut(i) = (byte(d, i).plus(v) & 255) as u8;
+    }
+}
+
+/// The place and size of the next smaller copy of a picture, which starts at `at`.
+#[inline(never)]
+pub fn smaller((at, w, h): (usize, usize, usize)) -> (usize, usize, usize) {
+    (at.plus(w.times(h)), (w / 2).max(1), (h / 2).max(1))
+}
+
+/// Adds ever smaller copies to a picture, each half the size of the last, which keep far away
+/// surfaces from shimmering.
+#[inline(never)]
+pub fn shrink(im: &mut Img) {
+    let mut from = (0usize, im.w, im.h);
+    while from.1.max(from.2) > 1 {
+        let to = smaller(from);
+        for i in 0..to.1.times(to.2) {
+            // Between four pixels, a lookup gives their mean.
+            let c = around(im, from, (rl(i.modulo(to.1).f64()) + 0.5) / rl(to.1.f64()), -((rl(i.over(to.1).f64()) + 0.5) / rl(to.2.f64())));
+            im.px.put(c);
+        }
+        from = to;
+    }
+}
+
+/// Lookup of a repeating picture at `uv` (see `Ctx::uv`), v up, moved by `off` texels: between the two
+/// copies whose texels are about as big as what the ray covers.
+#[inline(never)]
+pub fn sheet(im: &Img, uv: &[V3; 3], off: V3) -> V3 {
+    let (w, h) = (rl(im.w.f64()), rl(im.h.f64()));
+    let (u, v) = (uv[0].x + off.dot(uv[1]) / w, uv[0].y + off.dot(uv[2]) / h);
+    let mut n = uv[0].z * fmax(w, h);
+    let mut at = (0usize, im.w, im.h);
+    while n >= rl(2.0) && at.0 < im.px.len() {
+        at = smaller(at);
+        n = n * 0.5;
+    }
+    around(im, at, u, v).lerp(around(im, smaller(at), u, v), fmax(n - 1.0, rl(0.0)))
+}
+
+/// Bilinear lookup at (u, v), v up, of a repeating picture that starts at `at` in `im`.
+#[inline(never)]
+fn around(im: &Img, at: (usize, usize, usize), u: Real, v: Real) -> V3 {
+    let (w, h) = (rl(at.1.f64()), rl(at.2.f64()));
+    let (x, y) = ((u - u.floor()) * w + w - 0.5, (v.floor() + 1.0 - v) * h + h - 0.5);
+    let (s, x1, y1) = (x - x.floor(), x + 1.0, y + 1.0);
+    pixel(im, at, x, y).lerp(pixel(im, at, x1, y), s).lerp(pixel(im, at, x, y1).lerp(pixel(im, at, x1, y1), s), y - y.floor())
+}
+
+#[inline(never)]
+fn pixel(im: &Img, (at, w, h): (usize, usize, usize), x: Real, y: Real) -> V3 {
+    let i = at.plus(y.to_usize().modulo(h).times(w)).plus(x.to_usize().modulo(w));
+    // Past the smallest copy is the smallest.
+    get(&im.px, i.min(im.px.len().saturating_sub(1)))
+}

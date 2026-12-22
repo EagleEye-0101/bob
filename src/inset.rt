@@ -1,0 +1,352 @@
+// The flat sides of a part, each of all its faces in one plane, and their outlines; and inset():
+// borders on them, and the faces inside raised or sunk.
+
+use crate::at::cold::{At, AtMut};
+use crate::conv::{Strict, ToU32};
+use crate::csg::{pierced, seg_cross, triangulate_loops, uf_find};
+use crate::math::*;
+use crate::mesh::*;
+use crate::ops::{close, corner, crosses};
+use crate::real::{rl, Real};
+use crate::text::{st, which};
+
+type P = (Real, Real);
+
+/// Whether sel picks the face f; "" picks each one.
+#[inline(never)]
+fn picked(sel: &str, m: &Mesh, f: &Vec<u32>) -> bool {
+    let n = m.face_normal(f);
+    let along = match which(sel, "all top bottom left right front back sides side") {
+        /* all */ 0 => rl(1.0),
+        /* top */ 1 => n.z,
+        /* bottom */ 2 => -n.z,
+        /* left */ 3 => -n.x,
+        /* right */ 4 => n.x,
+        /* front */ 5 => -n.y,
+        /* back */ 6 => n.y,
+        /* sides side */ 7 | 8 => 1.0 - n.z.abs(),
+        _ => rl(0.0),
+    };
+    sel.is_empty() || along > rl(0.7) && n.len2() > rl(0.0)
+}
+
+/// The half-edges of the faces that sel picks, "" for each one, with their flat sides (faces of one
+/// plane that share an edge are one side) and the same edges beside them; and whether every edge
+/// is between two faces that run along it opposite ways. An edge that is not has the last
+/// half-edge, which is on no side, beside it.
+#[inline(never)]
+pub fn half_edges(m: &Mesh, sel: &str) -> (Vec<Rim>, bool) {
+    let mut e: Vec<Rim> = Vec::new();
+    let mut keys: Vec<u64> = Vec::new();
+    let mut fi = 0;
+    while fi < m.faces.len() {
+        let f = m.faces.at(fi);
+        let b = e.len();
+        let mut j = 0;
+        while j < f.len() && picked(sel, m, f) {
+            let k = if j.plus(1) < f.len() { j.plus(1) } else { 0 };
+            let (p, q) = ((*f.at(j)), (*f.at(k)));
+            e.put(Rim(p as usize, b.plus(k), fi, 0));
+            keys.put(if p < q { pkey(p, q) } else { pkey(q, p) });
+            j = j.plus(1);
+        }
+        fi = fi.plus(1);
+    }
+    let nh = e.len();
+    let ord = sort_order(&keys);
+    let mut side: Vec<usize> = iota(fi);
+    let mut ok = true;
+    let mut i = 0;
+    while i < nh {
+        let mut j = i.plus(1);
+        while j < nh && *keys.at(*ord.at(j)) == *keys.at(*ord.at(i)) {
+            j = j.plus(1);
+        }
+        let (a, b) = (*ord.at(i), *ord.at(j.minus(1)));
+        if j.minus(i) == 2 && e.at(a).0 != e.at(b).0 {
+            e.at_mut(a).3 = b;
+            e.at_mut(b).3 = a;
+            let (f, g) = (e.at(a).2, e.at(b).2);
+            if m.face_normal(m.faces.at(f)).dot(m.face_normal(m.faces.at(g))) > rl(1.0 - 1e-9) {
+                let r = uf_find(&mut side, f);
+                (*side.at_mut(r)) = uf_find(&mut side, g);
+            }
+        } else {
+            ok = false;
+            while i < j {
+                e.at_mut(*ord.at(i)).3 = nh;
+                i = i.plus(1);
+            }
+        }
+        i = j;
+    }
+    for h in e.iter_mut() {
+        h.2 = uf_find(&mut side, h.2);
+    }
+    e.put(Rim(usize::MAX, nh, usize::MAX, nh));
+    discard(side);
+    discard(ord);
+    discard(keys);
+    (e, ok)
+}
+
+/// A half-edge along the outline of a flat side: its start, the next one along the outline,
+/// its side, and the same edge on the side beside it. Start and side are usize::MAX if unused.
+#[derive(Drop)]
+pub struct Rim(pub usize, pub usize, pub usize, pub usize);
+
+/// The next half-edge that leaves the start of h, turning over h.
+#[inline(never)]
+pub fn around(e: &Vec<Rim>, h: usize) -> usize {
+    e.at(e.at(h).3).1
+}
+
+/// The edge from the start to the end of h.
+#[inline(never)]
+pub fn along(m: &Mesh, e: &Vec<Rim>, h: usize) -> V3 {
+    m.verts.at(e.at(e.at(h).1).0).sub((*m.verts.at(e.at(h).0)))
+}
+
+/// The next edge between two sides after h, along the outline of the side of h.
+#[inline(never)]
+pub fn next_rim(e: &Vec<Rim>, h: usize) -> usize {
+    let mut k = e.at(h).1;
+    while e.at(k).2 == e.at(e.at(k).3).2 {
+        k = around(e, k);
+    }
+    k
+}
+
+/// Whether the start of h is a point along a straight edge between two sides.
+#[inline(never)]
+fn straight(m: &Mesh, e: &Vec<Rim>, h: usize) -> bool {
+    let c = next_rim(e, e.at(h).3);
+    c != h && next_rim(e, e.at(c).3) == h && along(m, e, h).norm().dot(along(m, e, c).norm()) < rl(1e-12 - 1.0)
+}
+
+/// n zero vectors.
+#[inline(never)]
+pub fn zeros(n: usize) -> Vec<V3> {
+    let mut v = room(n);
+    while v.len() < n {
+        v.put(V3::zero());
+    }
+    v
+}
+
+/// The outlines of the flat sides of a closed solid, and the sides' normals. A point along a
+/// straight edge between two sides is left out.
+#[inline(never)]
+pub fn flat_sides(m: &Mesh) -> Option<(Vec<Rim>, Vec<V3>)> {
+    let (e, ok) = half_edges(m, "");
+    let nh = e.len().minus(1);
+    let mut norm = zeros(m.faces.len());
+    // Each side's normal from the areas of its faces.
+    let mut h = 0;
+    while h < nh && ok {
+        let s = e.at(h).2;
+        let p = m.verts.at(e.at(h).0).sub((*m.verts.at(0)));
+        (*norm.at_mut(s)) = norm.at(s).add(p.cross(along(m, &e, h)));
+        h = h.plus(1);
+    }
+    let mut out: Vec<Rim> = room(nh);
+    while out.len() < nh && ok {
+        let h = out.len();
+        let mut r = Rim(usize::MAX, 0, usize::MAX, 0);
+        if e.at(h).2 != e.at(e.at(h).3).2 && !straight(m, &e, h) {
+            let mut j = h;
+            r = Rim(e.at(h).0, next_rim(&e, h), e.at(h).2, 0);
+            while straight(m, &e, r.1) {
+                j = r.1;
+                r.1 = next_rim(&e, j);
+            }
+            r.3 = e.at(j).3;
+        }
+        out.put(r);
+    }
+    for n in norm.iter_mut() {
+        *n = n.norm();
+    }
+    discard(e);
+    if ok { Some((out, norm)) } else { None }
+}
+
+/// Insets each selected flat side in its own plane; faces of one plane that share an edge are
+/// one side. The old boundary stays in place, so two adjacent sides can both get borders
+/// without a seam.
+#[inline(never)]
+pub fn inset_faces(m: &mut Mesh, sel: &str, amt: Real, depth: Real) -> Result<(), String> {
+    if !amt.is_finite() || amt <= rl(0.0) || !depth.is_finite() {
+        return Err(st("inset: expected a positive amount and a finite depth"));
+    }
+    let (e, _) = half_edges(m, sel);
+    // The edges on the outline of each side.
+    let mut rims = lists(m.faces.len());
+    let mut h = 0;
+    while h.plus(1) < e.len() {
+        let s = e.at(h).2;
+        if e.at(e.at(h).3).2 != s {
+            rims.at_mut(s).put(h.u32());
+        }
+        h = h.plus(1);
+    }
+    let count = m.verts.len();
+    let mut seen = filled(e.len(), false);
+    let mut ok = true;
+    // A side goes where the first of its faces was.
+    let mut h = 0;
+    for f in std::mem::replace(&mut m.faces, Vec::new()) {
+        if picked(sel, m, &f) {
+            let hs = std::mem::replace(rims.at_mut(e.at(h).2), Vec::new());
+            h = h.plus(f.len());
+            ok = ok && (hs.is_empty() || inset_side(m, &e, &hs, &mut seen, m.face_normal(&f), amt, depth));
+            discard(hs);
+            discard(f);
+        } else {
+            m.faces.put(f);
+        }
+    }
+    discard(rims);
+    discard(e);
+    let bad = if !ok {
+        "inset: a flat side has no room for a border this wide; use a smaller amount"
+    } else if m.verts.len() == count {
+        "inset: no faces match the selector"
+    } else if depth != rl(0.0) && pierced(m) {
+        "inset: faces intersect at this depth"
+    } else {
+        ""
+    };
+    if !bad.is_empty() {
+        return Err(st(bad));
+    }
+    // A deep recess can turn a closed shell inside out without a crossing.
+    if depth < rl(0.0) && m.volume() < rl(0.0) && is_watertight(m) {
+        m.orient();
+    }
+    Ok(())
+}
+
+/// The borders and the inner faces of the side with the outline edges hs; false without room.
+#[inline(never)]
+fn inset_side(m: &mut Mesh, e: &Vec<Rim>, hs: &Vec<u32>, seen: &mut Vec<bool>, n: V3, amt: Real, depth: Real) -> bool {
+    let first = m.verts.len();
+    let mut rings: Vec<Vec<V3>> = Vec::new();
+    let mut lines: Vec<(P, P)> = Vec::new();
+    let o = *m.verts.at(e.at(*hs.at(0) as usize).0);
+    let mut ok = true;
+    for h in hs {
+        let mut k = *h as usize;
+        let mut l: Vec<u32> = Vec::new();
+        while !*seen.at(k) {
+            *seen.at_mut(k) = true;
+            l.put(e.at(k).0.u32());
+            k = next_rim(e, k);
+        }
+        if !l.is_empty() {
+            let mut r: Vec<V3> = Vec::new();
+            ok = ok && border(m, &l, &mut r, &mut lines, o, n, amt, depth);
+            rings.put(r);
+        }
+        discard(l);
+    }
+    if !ok || rings.len() == 1 {
+        let n = m.verts.len().minus(first);
+        close(m, n);
+        discard(rings);
+    } else if let Some(caps) = triangulate_loops(rings, n, rl(0.0)) {
+        // With holes: the corners are found again by where they are.
+        for c in &caps {
+            let mut f: Vec<u32> = Vec::new();
+            for p in c {
+                let mut i = first;
+                while *m.verts.at(i) != *p { i = i.plus(1); }
+                f.put(i.u32());
+            }
+            m.faces.put(f);
+        }
+        discard(caps);
+    } else {
+        ok = false;
+    }
+    discard(lines);
+    ok
+}
+
+/// The border along the outline l, with its inner corners in `corners` and as the last vertices of
+/// m; false when it has no room. `lines` has the inner edges of the side's other outlines, and o is the
+/// origin of the side's plane.
+#[inline(never)]
+fn border(m: &mut Mesh, l: &Vec<u32>, corners: &mut Vec<V3>, lines: &mut Vec<(P, P)>, o: V3, n: V3, amt: Real, depth: Real) -> bool {
+    let x = perp(n);
+    let y = n.cross(x);
+    let mut pts: Vec<P> = Vec::new();
+    for j in l {
+        let p = m.verts.at(*j as usize).sub(o);
+        pts.put((p.dot(x), p.dot(y)));
+    }
+    // Intersect consecutive offset lines. A doubled-back corner has no finite miter and
+    // cannot take a uniform border. A point along a straight edge is no corner.
+    let mut at: Vec<usize> = Vec::new();
+    let (mut ring, mut inner): (Vec<P>, Vec<P>) = (Vec::new(), Vec::new());
+    for k in 0..pts.len() {
+        let (p, a, b, _, _) = corner(&pts, k);
+        let den = 1.0 - a.0 * b.0 - a.1 * b.1;
+        if den < rl(2.0 - 1e-12) {
+            let t = amt / den;
+            at.put(k);
+            ring.put(p);
+            inner.put((p.0 + (a.1 - b.1) * t, p.1 + (b.0 - a.0) * t));
+        }
+    }
+    let mut ok = true;
+    let v = m.verts.len();
+    let c = at.len();
+    let old = lines.len();
+    let mut i = 0;
+    while i < c {
+        let j = if i.plus(1) < c { i.plus(1) } else { 0 };
+        let (s, t) = (*ring.at(i), *ring.at(j));
+        let (a, b) = (*inner.at(i), *inner.at(j));
+        // Opposite sides can pass each other and leave a simple polygon again. Require
+        // every edge to keep its direction, and to stay clear of the other outlines.
+        let (dx, dy) = (t.0 - s.0, t.1 - s.1);
+        let advance = (b.0 - a.0) * dx + (b.1 - a.1) * dy;
+        ok = ok && advance.is_finite() && advance > 1e-9 * (dx * dx + dy * dy) && !hits(a, b, lines, old);
+        lines.put((a, b));
+        let d = x.mul(a.0 - s.0).add(y.mul(a.1 - s.1)).add(n.mul(depth));
+        let mut k = *at.at(i);
+        let p = m.verts.at(*l.at(k) as usize).add(d);
+        corners.put(p);
+        m.add_vert(p);
+        let mut q: Vec<u32> = Vec::new();
+        q.put(*l.at(k));
+        while k != *at.at(j) {
+            k = k.plus(1);
+            if k == l.len() { k = 0; }
+            q.put(*l.at(k));
+        }
+        q.put(v.plus(j).u32());
+        q.put(v.plus(i).u32());
+        m.faces.put(q);
+        i = i.plus(1);
+    }
+    ok = ok && c > 2 && !crosses(&inner);
+    discard(at);
+    discard(inner);
+    discard(ring);
+    discard(pts);
+    ok
+}
+
+/// Whether the line from a to b crosses one of the first n lines.
+#[inline(never)]
+fn hits(a: P, b: P, lines: &Vec<(P, P)>, n: usize) -> bool {
+    let mut i = 0;
+    while i < n {
+        let q = *lines.at(i);
+        if seg_cross(a, b, q.0, q.1) { return true; }
+        i = i.plus(1);
+    }
+    false
+}

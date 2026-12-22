@@ -48,12 +48,13 @@ On macOS it also adds the usual Docker folders (`/usr/local/bin`, `/opt/homebrew
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
-| `spec` | optional `topic` (`materials`, `scene`, `anim`, `sculta`, `cli`, `all`) | the language reference (`bob spec`) |
-| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`), `scene`, `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | the compact JSON report for every part, with any warnings (such as parts that almost touch) |
-| `render` | `script`, `out` (`.png`/`.gif`/`.y4m`), optional `preview`, `size` (`WxH`), `spp`, `frames`, `show`, `cwd` | the written paths, the part report and, for PNG, the picture itself |
+| `spec` | optional `topic` (`materials`, `scene`, `anim`, `rig`, `sculta`, `cli`, `all`) | the language reference (`bob spec`) |
+| `eval` | `script`, optional `out` (list of `.glb`/`.stl`/`.obj`/`.3mf`), `scene`, `cwd`; for a batch `scripts`, `sets`, `out_dir`, `ext` (below) | a line of checks for every part, with any warnings (such as parts that almost touch); a batch returns a JSON line per model |
+| `render` | `script`, `out` (`.png`/`.gif`/`.y4m`), optional `preview`, `size` (`WxH`), `spp`, `frames`, `show`, `cwd` | the written paths, warnings, any leaky parts and, for PNG, the picture itself |
+| `live_preview` | `path` (`.pipe`), optional `script` (written to `path` first), `lan`, `stop`, `cwd` | the link of a [live 3D view](../live/README.md) that updates on every save, and whether the script built |
 | `inspect` | `path` (`.stl`/`.obj`), optional `cwd` | the checks for an existing mesh |
 
-- Scripts go to `bob eval --json` on stdin, so no script files are needed.
+- Scripts go to `bob eval` on stdin, so no script files are needed.
 - Errors from Bob (a syntax error, a render that is too large) come back as tool results marked
   as errors, which the agent reads and fixes.
 - `render` sends PNGs back as images, shrunk to about 512 pixels wide (`show` sets the width, 0
@@ -71,7 +72,7 @@ An agent pays tokens for every call, so `eval` also builds many models at once, 
   number, a string (a Bob string, such as a material name), a boolean or a list (a tuple).
 - `scripts`: several scripts, `{"name": script}`. With `sets` too, every script gets every variant.
 - `out_dir` writes `out_dir/<name>.<ext>`, or `out_dir/<name>_<k>.<ext>` for variant k (from 0);
-  `ext` is a list of `glb` (the default), `stl`, `obj`, `png`. A lone `script` is named `model`.
+  `ext` is a list of `glb` (the default), `stl`, `obj`, `3mf`, `png`. A lone `script` is named `model`.
 
 The result is one line `N/M ok; files: ...`, then one compact JSON line per model with its `name`.
 A failing model does not stop the others; the call is marked as an error if any failed. Building

@@ -1,4 +1,5 @@
 """Exercise the importer in fresh Blender processes using the bpy Python package."""
+import math
 import os
 import shutil
 import subprocess
@@ -94,6 +95,18 @@ class PipeComments(unittest.TestCase):
         hints = self.read('panel = box(1, 1, 1) | mat("wood", texture="a#b.png") # note\n')
         self.assertEqual(hints["mats"]["panel"]["texture"], "a#b.png")
 
+    def test_unclosed_quote_does_not_hide_later_hints(self):
+        hints = self.read("""
+light("area", at=(0, 0, 4),
+      size=(3, 1))
+bad = mat("unfinished)
+light("point", radius=0.3); render(ground=false)
+""")
+        self.assertEqual(len(hints["lights"]), 2)
+        self.assertEqual(hints["lights"][0]["size"], (3, 1))
+        self.assertEqual(hints["lights"][1]["radius"], 0.3)
+        self.assertFalse(hints["render"]["ground"])
+
 
 class BlenderExport(unittest.TestCase):
     def setUp(self):
@@ -166,6 +179,97 @@ class BlenderExport(unittest.TestCase):
         photo, = [n.image for n in nodes if n.type == "TEX_IMAGE"]
         self.assertTrue(photo.packed_file)
         self.assertEqual(tuple(photo.size), (4, 4))
+
+    def test_brush_direction_and_roughness_variation(self):
+        self.source.write_text("""
+panel = box(4,2,6,at=(5,-3,7)) | mat("steel", aniso=0.9, brush="spun")
+pin = cyl(0.25,2,at=(-2,0,0)) | mat("brass", aniso=0.8, brush="sunburst", rough_var=0.5)
+render(ground=false)
+""", encoding="utf-8")
+        self.convert(self.source, "--bob", self.bob)
+        scene, panel = self.reopen()
+        for ob, rotation in ((panel, 0.25), (scene.objects["pin"], 0.0)):
+            nodes = ob.active_material.node_tree.nodes
+            bsdf = next(n for n in nodes if n.type == "BSDF_PRINCIPLED")
+            self.assertTrue(bsdf.inputs["Tangent"].is_linked)
+            self.assertEqual(bsdf.inputs["Anisotropic Rotation"].default_value, rotation)
+            if ob != panel:
+                rough = bsdf.inputs["Roughness"].links[0].from_node
+                self.assertEqual(rough.operation, "MULTIPLY_ADD")
+                self.assertAlmostEqual(rough.inputs[1].default_value, 0.15)
+
+    def test_rectangular_lights(self):
+        self.source.write_text(SCRIPT + """
+w = 3; lamp(kind="area", at=[(0,-2,5), (1,-2,5)],
+            size=(w, w/4), power=120, color=(1,0,0))
+light("area", size=2)
+light("area", size=(4,0))
+""", encoding="utf-8")
+        self.convert(self.source, "--bob", self.bob)
+        scene, _ = self.reopen()
+        for i in (1, 2):
+            light = scene.objects[f"light_{i}"].data
+            self.assertEqual((light.type, light.shape), ("AREA", "RECTANGLE"))
+            self.assertEqual((light.size, light.size_y), (3, 0.75))
+            self.assertAlmostEqual(light.energy, 120, places=3)
+            self.assertEqual(tuple(light.color), (1, 0, 0))
+        for i, size in ((3, 2), (4, 4)):
+            light = scene.objects[f"light_{i}"].data
+            self.assertEqual((light.shape, light.size), ("SQUARE", size))
+
+    def test_computed_light_settings(self):
+        self.source.write_text(SCRIPT + """
+def side() = 7
+w = side()
+light("area", at=[(i,0,3) for i in range(3)], size=2)
+key = light("area", size=5)
+light("area", size=w)
+""", encoding="utf-8")
+        self.convert(self.source, "--bob", self.bob)
+        scene, _ = self.reopen()
+        # The GLB gives the placement count. A user function's result is unknown to the reader.
+        sizes = [scene.objects[f"light_{i}"].data.size for i in range(1, 6)]
+        self.assertEqual(sizes, [2, 2, 2, 5, 1])
+
+    def test_light_order(self):
+        # Blender sorts light_10 before light_2. Settings follow Bob's export order.
+        self.source.write_text(SCRIPT + "".join(
+            f'light("area", size={i})\n' for i in range(1, 12)) + """
+light(at=[(0,1,2), (2,1,2)], radius=0.25)
+light("spot", radius=0.75)
+sun(angle=3)
+light("sun", radius=5)
+light("directional", radius=7)
+world(sun=(1,1,1), sun_size=8)
+""", encoding="utf-8")
+        glb = self.source.with_suffix(".glb")
+        subprocess.run([self.bob, "eval", "--scene", "--out", glb, self.source],
+                       check=True, capture_output=True, timeout=30)
+        self.convert(glb)
+        scene, _ = self.reopen()
+        lights = [scene.objects[f"light_{i}"].data for i in range(19)]
+        self.assertAlmostEqual(lights[0].shadow_soft_size, 0.1)
+        self.assertEqual([light.size for light in lights[1:12]], list(range(1, 12)))
+        self.assertEqual([light.shadow_soft_size for light in lights[12:15]], [0.25, 0.25, 0.75])
+        for light, angle in zip(lights[15:], (3, 5, 7, 8)):
+            self.assertAlmostEqual(light.angle, math.radians(angle))
+
+    def test_lights_from_function_do_not_add_studio_rig(self):
+        self.source.write_text("panel = box(1)\ndef rig() = light('point')\nrig()\n", encoding="utf-8")
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bob_import.import_bob(bpy.context, str(self.source), bob_binary=str(self.bob))
+        lights = [o.data.type for o in bpy.context.scene.objects if o.type == "LIGHT"]
+        self.assertEqual(lights, ["POINT"])
+
+    def test_bare_glb_light_defaults(self):
+        self.source.write_text(SCRIPT + 'light("area", size=(3, 1))\n', encoding="utf-8")
+        glb = self.folder / "direct.glb"
+        subprocess.run([self.bob, "eval", "--scene", "--out", glb, self.source],
+                       check=True, capture_output=True, timeout=30)
+        self.convert(glb)
+        scene, _ = self.reopen()
+        light = scene.objects["light_1"].data
+        self.assertEqual((light.type, light.shape, light.size), ("AREA", "SQUARE", 1))
 
     def test_glb_origins_and_import_options(self):
         glb = self.folder / "direct.glb"

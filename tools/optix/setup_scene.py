@@ -116,9 +116,9 @@ def _camera(scene, camera, settings, center, radius, aspect):
 
 def _studio(center, r):
     rig = [
-        ((-2.2, -2.6, 2.8), 100, 1.6, (1, 0.96, 0.9)),
-        ((3.0, -1.6, 1.2), 25, 2.0, (0.85, 0.9, 1.0)),
-        ((0.6, 3.0, 2.4), 60, 1.2, (1.0, 1.0, 1.0)),
+        ((-2.2, -2.6, 2.8), 110, 2.0, (1, 0.97, 0.92)),
+        ((3.0, -1.6, 1.2), 5, 2.0, (0.88, 0.93, 1.0)),
+        ((0.6, 3.0, 2.4), 40, 1.6, (1.0, 1.0, 1.0)),
     ]
     return [
         {
@@ -174,10 +174,14 @@ def prepare(data, width, height):
     _camera(scene, data.get("camera", {}), settings, center, radius, width / height)
     sun = world.get("sun_strength", 3 if "sun" in world or world.get("physical", 0) > 0 else 0)
     strength = world.get("strength", 1.0)
-    if settings.get("studio") or (not items and not world):
+    own = bool(items)
+    sunny = any(i.get("kind") in ("sun", "directional") for i in items)
+    if not world and (settings.get("studio") or not sunny):
+        # Bob's grey studio, brighter with lamps of the script's own.
+        low = (0.6,) * 3 if own else (0.43, 0.43, 0.44)
+        world = {"top": (0.25 if own else 0.03,) * 3, "horizon": low, "bottom": low}
+    if settings.get("studio") or (not own and not data.get("world")):
         items.extend(_studio(center, max(radius, 0.1)))
-        if not world:
-            strength *= 0.3
     if sun > 0:
         items.append(
             {

@@ -1,0 +1,49 @@
+# Live preview
+
+`bob-live` shows a Bob script in 3D in a window of its own and rebuilds it on every save. It works
+on Windows, Linux and macOS. The window needs Edge, Chrome, Chromium or Brave (Windows comes with
+Edge); with any other browser it opens a tab. Phones and tablets can watch too.
+
+```sh
+bob-live scene.pipe          # opens a window (http://127.0.0.1:8420/)
+bob-live scene.pipe --tab    # opens a browser tab instead
+bob-live scene.pipe --lan    # also prints a link and a QR code for a phone or tablet
+```
+
+The installers set up the command. From a checkout: `python3 tools/live/bob-live.py scene.pipe`
+(Python 3.8 or newer, nothing to install; it runs the `bob` on your `PATH`, or `$BOB`).
+
+- **View:** drag to turn, scroll or pinch to zoom, right drag or two fingers to move. Tap a part
+  for its size, double tap to focus on it. Keys: F frame, C script camera, W wire, P parts,
+  R render, arrows turn, space plays.
+- **On a save** the model changes in place, new and changed parts light up for a second and your
+  view stays. If the script has an error, its line and Bob's fix show over the last good model.
+  Meshes and pictures the script names are watched too.
+- **Render** path traces the current view with Bob and shows the picture beside the model. Finer
+  takes longer and is cleaner. Your script is not changed.
+- **Skeletons and animations** in the GLB play, pause and scrub.
+
+Relative paths in the script start from the current folder, as with `bob eval`; `--cwd` changes it.
+
+## Who can see it
+
+By default only this computer. With `--lan`, anyone who has the link can watch until you stop
+it: the link holds a random key, and without the key nothing is served. The page can only get the
+model, the picture and Bob's messages, never a file. The link is plain http, so use it on a
+network you trust. Windows may ask to let Python through its firewall. Inside WSL a phone
+usually cannot reach the preview; run `bob-live` from Windows instead.
+
+## For agents
+
+Start it once, in the background, and keep editing the file. `--json` prints one line,
+`{"url": ...}`; `--no-open` leaves the browser alone; `--stdin` stops it when its input closes.
+Starting it again for the same script prints the link of the one that is open. `GET /state` gives
+the last build as JSON: `status` (`building`, `ok` or `error`), `error`, `parts` and `warnings`.
+Through MCP, use the `live_preview` tool.
+
+## Limits
+
+The view uses the exported GLB with simple lighting: one light casts shadows, glowing parts do not
+light others, metal does not mirror nearby parts, and wood, marble, photo textures, fog and
+`hdri=` skies show only in a render. It reads the sky, exposure and tone curve from the script when
+they are plain values. A script that moves things with `t` shows its first frame.

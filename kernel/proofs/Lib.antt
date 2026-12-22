@@ -5,7 +5,7 @@ from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from native.List use elements, lengths
 from std.List use Mem, append-nil, append_assoc
 from native.Bool use eqb-eq-true_iff
-from Rattle.kernel.crate.needs use contains-returns-goal, is_closed-returns-goal, pad-loop-bytes-preserved-goal
+from Rattle.kernel.crate.needs use is_closed-returns-goal, meets-returns-goal, pad-loop-bytes-preserved-goal
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -34,13 +34,13 @@ mem-at l i {x} e =
 
 pub ruleset default_tactic = (auto, with_elements, with_lists, elements, lengths, append-nil, append_assoc)
 
-pub contains-returns {𝓁} : contains-returns-goal {𝓁}
-contains-returns known hit = elim known.match-binary_search.branch [
+pub meets-returns {𝓁} : meets-returns-goal {𝓁}
+meets-returns known hit = elim known.match-get_mut.branch [
     inl way ↦
       let t : eqb way.element-sorted.value known.args.key ≡ true = sym way.value-is ∙ hit in
       let same : way.element-sorted.value ≡ known.args.key = (eqb-eq-true_iff way.element-sorted.value known.args.key).0 t in
       subst (λ (v : ℕ). Mem v known.args.sorted.now) same
-        (mem-at known.args.sorted.now way.in-Ok.field-0 way.element-sorted.is)
+        (mem-at known.args.sorted.now way.in-Some.field-0.old way.element-sorted.is)
   | inr way ↦ grind (way.value-is, hit)
   ]
 

@@ -1,12 +1,13 @@
 # Installs Bob on Windows. Bob is a 64-bit Linux program, so it runs in WSL; this script puts
 # the binary inside WSL and adds `bob` commands on the Windows side that call it, and the MCP
-# server (tools/mcp/bob-mcp.py) next to them.
+# server (tools/mcp/bob-mcp.py) and `bob-live` (live preview in a browser, tools/live) next to them.
 # Usage (PowerShell):  irm https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 $url = if ($env:BOB_URL) { $env:BOB_URL } else { 'https://github.com/bndrwe/bob/releases/latest/download/bob-linux-x86_64' }
 $distUrl = if ($env:BOB_DIST_URL) { $env:BOB_DIST_URL } else { 'https://raw.githubusercontent.com/bndrwe/bob/main/dist/bob-linux-x86_64' }
 $skillUrl = if ($env:BOB_SKILL_URL) { $env:BOB_SKILL_URL } else { 'https://raw.githubusercontent.com/bndrwe/bob/main/skills/bob/SKILL.md' }
 $mcpUrl = if ($env:BOB_MCP_URL) { $env:BOB_MCP_URL } else { 'https://raw.githubusercontent.com/bndrwe/bob/main/tools/mcp/bob-mcp.py' }
+$liveUrl = if ($env:BOB_LIVE_URL) { $env:BOB_LIVE_URL } else { 'https://raw.githubusercontent.com/bndrwe/bob/main/tools/live' }
 
 if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
     throw 'Bob runs in WSL. Install it with: wsl --install   (then restart and run this again)'
@@ -60,6 +61,8 @@ if (-not ($entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_
 $skillDir = if ($env:BOB_SKILL_DIR) { $env:BOB_SKILL_DIR } else { Join-Path $env:USERPROFILE '.claude\skills\bob' }
 New-Item -ItemType Directory -Force -Path $skillDir | Out-Null
 Invoke-WebRequest -UseBasicParsing -Uri $skillUrl -OutFile (Join-Path $skillDir 'SKILL.md')
+try { Invoke-WebRequest -UseBasicParsing -Uri ($skillUrl -replace '[^/]*$', 'scenes.md') -OutFile (Join-Path $skillDir 'scenes.md') }
+catch { Write-Host 'scenes.md of the skill was not downloaded' }
 
 $v = (& (Join-Path $bin 'bob.cmd') version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $v) { throw 'Installed Bob failed to run in WSL.' }
@@ -79,8 +82,18 @@ if ($mcp) {
     else {
         $ok = $false
         try { $ok = (& python.exe -c 'print(1)' 2>$null) -eq '1' } catch { }
-        if (-not $ok) { Write-Host 'The MCP server needs Python 3: winget install Python.Python.3.12' }
+        if (-not $ok) { Write-Host 'The MCP server and bob-live need Python 3: winget install Python.Python.3.12' }
     }
+    # The live preview: bob-live for cmd and PowerShell, and for Git Bash. It uses bob-mcp.py to run bob.
+    $live = 'bob-live.py', 'bob-live.html', 'bob-live.cmd', 'bob-live' | ForEach-Object { Join-Path $bin $_ }
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "$liveUrl/bob-live.py" -OutFile $live[0]
+        Invoke-WebRequest -UseBasicParsing -Uri "$liveUrl/bob-live.html" -OutFile $live[1]
+        Set-Content -Encoding ascii -Path $live[2] -Value ('@' + ($py -join ' ') + ' "%~dp0bob-live.py" %*')
+        Set-Content -Encoding ascii -NoNewline -Path $live[3] -Value ("#!/bin/sh`nexec " + ($py -join ' ') + " `"`$(dirname `"`$0`")/bob-live.py`" `"`$@`"`n")
+        Write-Host 'Live 3D preview: bob-live scene.pipe'
+    }
+    catch { Remove-Item $live -ErrorAction SilentlyContinue }
     Write-Host "MCP (optional): claude mcp add -s user bob -- $($py -join ' ') `"$mcp`""
     Write-Host '  other clients: https://github.com/bndrwe/bob/blob/main/tools/mcp/README.md'
 }

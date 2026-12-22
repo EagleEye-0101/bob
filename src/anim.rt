@@ -1,0 +1,358 @@
+// Animation: easing, paths, ready-made cycles for skeletons, and the motion of a mesh between frames.
+
+use crate::at::cold::{At, AtMut};
+use crate::conv::{Strict, ToF64};
+use crate::math::*;
+use crate::mesh::spline;
+use crate::rig::{Quat, Rig, ROOT};
+
+/// How far a change has come after the part `x` (0..1) of its time, by the name of its easing.
+#[inline(never)]
+pub fn shape(name: &str, x: Real) -> Option<Real> {
+    let x = clamp(x, rl(0.0), rl(1.0));
+    let y = 1.0 - x;
+    Some(match name {
+        "smooth" => x * x * (rl(3.0) - x * 2.0),
+        "linear" => x,
+        "hold" => x.floor(),
+        "in" => x * x,
+        "out" => 1.0 - y * y,
+        // Swings past the end twice.
+        "spring" => 1.0 - y * y * y * (x * 14.0).cos(),
+        // Falls, then three lower hops: the least of four parabolas (Penner's bounce).
+        "bounce" => {
+            let mut b = rl(1.0);
+            for (c, h) in [(0.0, 0.0), (1.5, 0.75), (2.25, 0.9375), (2.625, 0.984375)] {
+                let d = x * 2.75 - c;
+                b = b.min(d * d + h);
+            }
+            b
+        }
+        _ => return None,
+    })
+}
+
+/// A turn and the shift after it: where something that rests at the origin and faces -y is.
+pub type Place = (Quat, V3);
+
+/// `p`, which moves with something at `f`.
+#[inline(never)]
+pub fn placed(f: Place, p: V3) -> V3 {
+    f.0.turn(p).add(f.1)
+}
+
+/// A curve through points, and how far along it each point is. One that ends where it starts goes round.
+#[derive(Drop)]
+pub struct Path {
+    /// Points with the way to them.
+    p: Vec<(V3, Real)>,
+    pub len: Real,
+    pub closed: bool,
+}
+
+impl Path {
+    /// None if the points are not two apart. Without points the way goes straight to the front.
+    #[inline(never)]
+    pub fn new(points: &Vec<V3>) -> Option<Path> {
+        if points.is_empty() {
+            return Some(Path { p: Vec::new(), len: rl(0.0), closed: false });
+        }
+        let mut c = points.clone();
+        let closed = c.len() > 3 && c.at(0).sub(*c.at(c.len().minus(1))).len() < rl(1e-6);
+        if closed {
+            c.pop();
+        }
+        let mut c = spline(&c, 16, closed);
+        if closed {
+            c.put(*points.at(0));
+        }
+        let mut p: Vec<(V3, Real)> = Vec::new();
+        let mut len = rl(0.0);
+        for q in &c {
+            let d = p.last().map_or(rl(1.0), |l| q.sub(l.0).len());
+            if d > rl(0.0) {
+                len = if p.is_empty() { rl(0.0) } else { len + d };
+                p.put((*q, len));
+            }
+        }
+        if p.len() > 1 && len.is_finite() { Some(Path { p, len, closed }) } else { None }
+    }
+
+    /// The point `d` along. Past an open end the path runs straight on.
+    #[inline(never)]
+    pub fn point(&self, d: Real) -> V3 {
+        let d = if self.closed { d - (d / self.len).floor() * self.len } else { d };
+        let (mut lo, mut hi) = (0, self.p.len().minus(1));
+        while hi.minus(lo) > 1 {
+            let mid = lo.plus(hi) / 2;
+            if self.p.at(mid).1 <= d { lo = mid } else { hi = mid }
+        }
+        let ((p, a), (q, b)) = (*self.p.at(lo), *self.p.at(hi));
+        p.lerp(q, (d - a) / (b - a))
+    }
+
+    /// The direction at `d`, over a hundredth of the path: degrees up and degrees around, from -y.
+    #[inline(never)]
+    fn heading(&self, d: Real) -> (Real, Real) {
+        let h = self.len * 0.005;
+        let v = self.point(d + h).sub(self.point(d - h)).norm();
+        (clamp(v.z, rl(-1.0), rl(1.0)).asin() * 180.0 / PI, v.x.atan2(-v.y) * 180.0 / PI)
+    }
+
+    /// The place at `d`, facing along the path and leaning into its turns as at `bank` metres a
+    /// second. What stands on the path (`level`) does not tilt with it.
+    #[inline(never)]
+    pub fn place(&self, d: Real, bank: Real, level: bool) -> Place {
+        if self.p.is_empty() {
+            return (Quat::one(), v3(rl(0.0), -d, rl(0.0)));
+        }
+        let (up, turn) = self.heading(d);
+        let h = self.len * 0.02;
+        let bend = wrapped(self.heading(d + h).1 - self.heading(d - h).1) * PI / 180.0 / (h * 2.0);
+        let lean = (bank * bank * bend / 9.81).atan() * 180.0 / PI;
+        let q = Quat::euler(v3(if level { rl(0.0) } else { -up }, rl(0.0), turn)).mul(Quat::euler(v3(rl(0.0), lean, rl(0.0))));
+        (q, self.point(d))
+    }
+}
+
+/// An angle in degrees, brought to -180..180.
+#[inline(never)]
+fn wrapped(a: Real) -> Real {
+    a - (a / 360.0).round() * 360.0
+}
+
+/// The ready-made motions: how long each takes in seconds, and the ground it covers by the length of a
+/// leg, or the wingspan. Those from `ONCE` on do not repeat.
+pub const MOVES: [(&str, f64, f64); 9] = [("walk", 1.1, 1.25), ("run", 0.7, 2.4), ("idle", 4.0, 0.0), ("flap", 0.5, 2.5), ("glide", 2.0, 5.0), ("jump", 1.3, 0.0), ("turn", 1.0, 0.0), ("wave", 2.0, 0.0), ("attack", 1.0, 0.0)];
+pub const ONCE: usize = 5;
+
+/// Which motion a name like `walk` or `walk_loop` is.
+#[inline(never)]
+pub fn kind_of(w: &str) -> Option<usize> {
+    MOVES.iter().position(|m| w.starts_with(m.0))
+}
+
+/// Moves the whole skeleton to `f`.
+#[inline(never)]
+pub fn moved(r: &mut Rig, f: Place) {
+    for b in r.bones.iter_mut() {
+        if b.up == ROOT {
+            b.mv = placed(f, b.head.add(b.mv)).sub(b.head);
+            b.q = f.0.mul(b.q);
+        }
+    }
+    r.settle();
+}
+
+// The motions are in anim.txt, in Bob's language: _NAME() gives [pose, turn, foot, ...] of the skeleton _r after
+// _n cycles, _s how large, _L the length of its legs or its wingspan. A foot is [height, heel up, turn,
+// way forward], lengths by _L, and stands where that puts it. Timing and angles are those of adults
+// (Perry, Gait Analysis; Novacheck, The biomechanics of running). _go has them for one gait g: the
+// part of a cycle a foot is down, the ground covered, degrees the toes are up as the heel lands and
+// the heel is up as they leave, the lift; how low the hips are and go up, down and aside; twist, arms,
+// elbow, lean; where in its cycle a front leg is when the hind leg of its side lands.
+
+/// Puts foot `k` of a skeleton with 2 or 4 down at the place `f`, as _ft in anim.txt gives it.
+#[inline(never)]
+pub fn stand(r: &mut Rig, k: usize, four: bool, [up, tip, yaw]: [Real; 3], size: Real, f: Place) {
+    let zero = rl(0.0);
+    let Some(i) = r.find(["foot_l", "foot_r", "hand_l", "hand_r"][k % 4], false) else { return };
+    // The foot rolls over the heel as it lands and over the ball as it leaves.
+    let b = *r.get(i);
+    let back = if tip < zero { (b.tail.y - b.head.y) * 0.4 } else { b.head.y - b.tail.y };
+    let (s, c) = (deg(tip).sin(), deg(tip).cos());
+    let to = v3(b.head.x, b.head.y + back * c - b.head.z * s - back, back * s + b.head.z * c + up * size);
+    let q = f.0.mul(Quat::euler(v3(zero, zero, yaw)));
+    let d = q.turn(vf(0.0, -1.0, 0.0));
+    let pole = if four { V3::splat(rl(f64::INFINITY)) } else { q.turn(v3(b.head.x * 0.9 / size, rl(-1.0), zero)) };
+    r.reach(i, [q.turn(to).add(f.1), pole, v3(tip, zero, d.x.atan2(-d.y) * 180.0 / PI)]);
+    // The toes stay on the ground while the heel is up.
+    if let Some(i) = r.find(["toes_l", "toes_r", "", ""][k % 4], false) {
+        let b = r.get_mut(i);
+        b.q = b.q.mul(Quat::euler(v3(fmax(tip, zero) * if up > zero { -0.5 } else { -1.0 }, zero, zero)));
+    }
+    r.settle();
+}
+
+/// How bones swing after the body: `hz` times a second, losing the part `damp` of what would just stop
+/// them, with `sag` the place where they come to rest. Bones to avoid are `radius` thick.
+#[derive(Clone, Copy)]
+pub struct Spring {
+    pub hz: Real,
+    pub damp: Real,
+    pub sag: V3,
+    pub radius: Real,
+    /// The bones bend less than this angle, in radians.
+    pub bend: Real,
+    /// Whether the bones shift rather than turn.
+    pub slide: bool,
+}
+
+/// The end of a bone: whether it swings (1) or is one to avoid (2), where the pose had it, how far off
+/// that it is, its speed, and that of the pose.
+#[derive(Clone, Copy)]
+pub struct Tip {
+    pub does: usize,
+    pub was: V3,
+    pub off: V3,
+    pub v: V3,
+    pub pace: V3,
+}
+
+/// The swing that the statement at `line` gives the bones of a skeleton in a clip, after `step` steps.
+#[derive(Drop)]
+pub struct Swing {
+    pub line: usize,
+    pub clip: usize,
+    pub step: usize,
+    pub b: Vec<Tip>,
+}
+
+impl Spring {
+    /// Moves the ends of the chosen bones and of all after them on by `h` seconds, to the pose `r`.
+    /// With `jump` the pose is the one a loop starts over with, and goes on as fast as before.
+    #[inline(never)]
+    pub fn swing(&self, r: &mut Rig, s: &mut Swing, h: Real, jump: bool, last: bool) {
+        // Exact for a spring whose rest moves evenly, so no stiffness makes it blow up.
+        let w = self.hz * 2.0 * PI;
+        let (a, wd) = (self.damp * w, w * (rl(1.0) - self.damp * self.damp).sqrt());
+        let (e, c, n) = ((-a * h).exp(), (wd * h).cos(), (wd * h).sin());
+        for i in 0..r.bones.len() {
+            let mut tip = *s.b.at(i);
+            let up = r.get(i).up;
+            if tip.does != 1 {
+                if up == ROOT || s.b.at(up).does != 1 {
+                    continue;
+                }
+                s.b.at_mut(i).does = 1;
+                tip.does = 1;
+            }
+            let (head, to) = (r.posed(i, rl(0.0)), r.posed(i, rl(1.0)));
+            if s.step > 0 && !jump && h > rl(0.0) {
+                tip.pace = to.sub(tip.was).mul(rl(1.0) / h);
+            }
+            // The first step starts in the motion that is under way.
+            let v = if s.step == 1 { V3::zero() } else { tip.v.sub(tip.pace) };
+            let y = tip.off.sub(self.sag);
+            let q = v.add(y.mul(a)).mul(rl(1.0) / wd);
+            let y1 = y.mul(c).add(q.mul(n)).mul(e);
+            tip.v = q.mul(c).sub(y.mul(n)).mul(e * wd).sub(y1.mul(a)).add(tip.pace);
+            let mut x = to.add(y1).add(self.sag);
+            for (o, b) in s.b.iter().enumerate() {
+                if b.does == 2 {
+                    // Out of a capsule around the bone.
+                    let p = r.posed(o, rl(0.0));
+                    let l = r.posed(o, rl(1.0)).sub(p);
+                    let near = p.add(l.mul(clamp(x.sub(p).dot(l) / l.len2(), rl(0.0), rl(1.0))));
+                    let d = x.sub(near);
+                    if d.len() < self.radius {
+                        x = near.add(d.norm().mul(self.radius));
+                    }
+                }
+            }
+            if !self.slide {
+                x = head.add(x.sub(head).norm().mul(to.sub(head).len()));
+            }
+            tip.was = to;
+            tip.off = x.sub(to);
+            if !last {
+                *s.b.at_mut(i) = tip;
+            }
+            if !self.slide {
+                // The spring goes on freely; what shows of it nears the limit softly.
+                let (n, d) = (to.sub(head).norm(), x.sub(head).norm());
+                let side = d.sub(n.mul(d.dot(n)));
+                let f = side.len().atan2(d.dot(n));
+                let f1 = f / (rl(1.0) + (f / self.bend) * (f / self.bend)).sqrt();
+                x = head.add(n.mul(f1.cos()).add(side.norm().mul(f1.sin())).mul(to.sub(head).len()));
+            }
+            r.aim(i, x, self.slide);
+            r.settle();
+        }
+        s.step = s.step.plus(!last as usize);
+    }
+}
+
+/// How something is moved from where it rests: scaled along its axes, turned, then shifted.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Moved {
+    pub q: Quat,
+    pub s: V3,
+    pub by: V3,
+}
+
+/// The place in `rest` of the point farthest from `a` (`k` 0), from the line through it along `e` (1) or
+/// from the plane through it across `e` (2), and how far that is.
+#[inline(never)]
+fn farthest(rest: &Vec<V3>, a: V3, k: usize, e: V3) -> (usize, Real) {
+    let mut most = (0, rl(0.0));
+    for (i, p) in rest.iter().enumerate() {
+        let d = p.sub(a);
+        let w = if k == 0 { d.len() } else if k == 1 { d.cross(e).len() } else { d.dot(e).abs() };
+        if w > most.1 * 1.000001 {
+            most = (i, w);
+        }
+    }
+    most
+}
+
+/// x f0 + y f1 + z f2, for the numbers of f by columns.
+#[inline(never)]
+fn mixed(f: &[V3; 3], x: Real, y: Real, z: Real) -> V3 {
+    f[0].mul(x).add(f[1].mul(y)).add(f[2].mul(z))
+}
+
+/// How `now` is `rest` moved without a change of shape, if it is.
+#[inline(never)]
+pub fn motion(rest: &Vec<V3>, now: &Vec<V3>) -> Option<Moved> {
+    let (a, fa) = (*rest.first()?, *now.first()?);
+    if rest.len() != now.len() {
+        return None;
+    }
+    // Three points as far from the first, from the line and from the plane of those before as can be.
+    let (i, size) = farthest(rest, a, 0, a);
+    let c = rest.at(i).sub(a);
+    let (j, far) = farthest(rest, a, 1, c.norm());
+    let e1 = rest.at(j).sub(a);
+    let normal = c.cross(e1);
+    let (k, deep) = farthest(rest, a, 2, normal.norm());
+    let (f0, f1, mut f2, mut e2) = (now.at(i).sub(fa), now.at(j).sub(fa), now.at(k).sub(fa), rest.at(k).sub(a));
+    if !(far > size * 1e-6) {
+        return None;
+    }
+    if !(deep > size * 1e-6) {
+        // A flat part: its normal, as long as it grew, stands in for the fourth point.
+        e2 = normal;
+        f2 = f0.cross(f1).mul(size / f0.len());
+    }
+    // The matrix that takes each point to where it is now, by columns.
+    let vol = rl(1.0) / e2.dot(normal);
+    let (g0, g1, g2) = (e1.cross(e2).mul(vol), e2.cross(c).mul(vol), normal.mul(vol));
+    let f = [f0, f1, f2];
+    let (x, y, z) = (mixed(&f, g0.x, g1.x, g2.x), mixed(&f, g0.y, g1.y, g2.y), mixed(&f, g0.z, g1.z, g2.z));
+    let mut s = v3(x.len(), y.len(), z.len());
+    if x.cross(y).dot(z) < rl(0.0) {
+        s.z = -s.z;
+    }
+    let [i, j, k, w] = crate::export::quat_of(x.mul(rl(1.0) / s.x), y.mul(rl(1.0) / s.y), z.mul(rl(1.0) / s.z));
+    let q = Quat { w, v: v3(i, j, k) };
+    let m = Moved { q, s, by: fa.sub(q.turn(a.hadamard(s))) };
+    for (p, o) in rest.iter().zip(now.iter()) {
+        if !(m.of(*p).sub(*o).len() <= f0.len() * 1e-5) {
+            return None;
+        }
+    }
+    Some(m)
+}
+
+impl Moved {
+    #[inline(never)]
+    pub fn same(&self, o: &Moved) -> bool {
+        *self == *o
+    }
+
+    #[inline(never)]
+    pub fn of(&self, p: V3) -> V3 {
+        self.q.turn(p.hadamard(self.s)).add(self.by)
+    }
+}

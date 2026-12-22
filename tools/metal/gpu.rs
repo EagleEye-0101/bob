@@ -1,6 +1,6 @@
 //! Translate the evaluated Bob scene to the packed buffers in shaders/Shared.metal.
 //! No intermediate files or second interpretation of the .pipe language.
-use super::{Cam, Ctx, Image, Material, RLight, Real, RenderSettings, V3};
+use super::{Cam, Ctx, Image, Material, Place, RLight, Real, RenderSettings, V3};
 use std::ffi::{c_char, c_void};
 use std::mem::size_of_val;
 use std::slice;
@@ -37,13 +37,13 @@ struct Config {
     frame: U4,
     counts: U4,
     options: U4,
-    world: [F4; 7],
+    world: [F4; 8],
     image: U4,
 }
 
 #[repr(C)]
 struct RawMat {
-    fields: [F4; 11],
+    fields: [F4; 13],
     images: U4,
 }
 
@@ -70,8 +70,8 @@ struct Timings {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Config>() == 256);
-    assert!(std::mem::size_of::<RawMat>() == 192);
+    assert!(std::mem::size_of::<Config>() == 272);
+    assert!(std::mem::size_of::<RawMat>() == 224);
     assert!(std::mem::size_of::<Emitter>() == 16);
 };
 
@@ -92,6 +92,16 @@ extern "C" {
 fn text(buf: &[u8]) -> String {
     let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// The name this executable was started as, so `spec`, the help text and `version` name the
+/// command on the PATH: `bob` after tools/install.sh copies it there, `bob-metal` in target/.
+pub fn program() -> String {
+    std::env::args_os()
+        .next()
+        .and_then(|path| std::path::Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "bob-metal".to_owned())
 }
 
 pub fn device() -> Result<String, String> {
@@ -115,7 +125,7 @@ fn f4(x: Real, y: Real, z: Real, w: Real) -> F4 {
     [x.to_f32(), y.to_f32(), z.to_f32(), w.to_f32()]
 }
 
-fn material(m: &Material, tex: (V3, Real)) -> RawMat {
+fn material(m: &Material, tex: Place) -> RawMat {
     RawMat {
         fields: [
             xyz(m.color, m.alpha.to_f32()),
@@ -125,12 +135,14 @@ fn material(m: &Material, tex: (V3, Real)) -> RawMat {
             f4(m.clearcoat, m.sheen, m.aniso, m.depth),
             [m.sk as f32, m.bump.to_f32(), m.snow.to_f32(), m.tscale.to_f32()],
             xyz(m.fx, m.sss.to_f32()),
-            xyz(m.edge, 0.0),
+            xyz(m.edge, m.rough_var.to_f32()),
             xyz(tex.0, tex.1.to_f32()),
-            xyz(m.sss_radius, 0.0),
+            xyz(m.sss_radius, f32::from_bits(m.rest)),
             xyz(m.sss_color, 0.0),
+            xyz(tex.2, m.fin as f32),
+            xyz(tex.3, m.fin_k.to_f32()),
         ],
-        images: [m.ti[0] as u32, m.ti[1] as u32, m.ti[2] as u32, 0],
+        images: [m.ti[0] as u32, m.ti[1] as u32, m.ti[2] as u32, m.brush as u32],
     }
 }
 
@@ -142,7 +154,7 @@ fn light(l: &RLight) -> [F4; 7] {
         xyz(l.b, l.cos_max.to_f32()),
         xyz(l.color, l.power.to_f32()),
         xyz(l.le, if l.camera { 1.0 } else { 0.0 }),
-        [l.cos_out.to_f32(), l.cos_in.to_f32(), 0.0, 0.0],
+        [l.cos_out.to_f32(), l.cos_in.to_f32(), l.size2.to_f32(), f32::from(l.soft)],
     ]
 }
 
@@ -167,10 +179,13 @@ pub(super) fn render(
     nlights: usize,
 ) -> Result<Image, String> {
     let bounces = u32::try_from(ctx.bounces).map_err(|_| "Metal bounce count exceeds 32 bits".to_owned())?;
+    // Match render.rt: screen-space effects do not apply to a transparent background.
+    let bloom = if ctx.clear { 0.0 } else { bloom.to_f32().min(1.0) };
+    let lens = if ctx.clear { 0.0 } else { rs.lens.to_f32() };
     // A box blur's radius scales with the image height. The total-pixel
     // budget alone permits very thin images with hundreds of thousands of
     // taps per pixel, which would stall a single GPU submission.
-    if bloom.0 > 0.0 && h > 16_384 {
+    if bloom > 0.0 && h > 16_384 {
         return Err("Metal bloom supports heights up to 16384. Set render(bloom=0) or use --cpu.".to_owned());
     }
     let bvh = ctx.bvh;
@@ -233,7 +248,7 @@ pub(super) fn render(
         params: [ground_z, ctx.clamp.to_f32(), ctx.pix.to_f32(), ctx.emit_total.to_f32()],
         frame: [w as u32, h as u32, spp as u32, bounces],
         counts: [ground_id, lights.len() as u32, emitters.len() as u32, n as u32],
-        options: [rs.seed as u32, (rs.seed >> 32) as u32, ctx.opaque.iter().all(|&x| x) as u32, 0],
+        options: [rs.seed as u32, (rs.seed >> 32) as u32, ctx.opaque.iter().all(|&x| x) as u32, ctx.clear as u32],
         world: [
             xyz(world.top, world.strength.to_f32()),
             xyz(world.horizon, world.physical.to_f32()),
@@ -241,7 +256,8 @@ pub(super) fn render(
             xyz(world.sun_dir, world.sun_strength.to_f32()),
             xyz(world.glow, world.glow_height.to_f32()),
             xyz(world.fog_color, world.fog_height.to_f32()),
-            [ctx.env.rot.to_f32(), 0.0, 0.0, 0.0],
+            [ctx.env.rot.to_f32(), world.sweep.x.to_f32(), world.sweep.y.to_f32(), world.sweep.z.to_f32()],
+            xyz(world.room, 0.0),
         ],
         image: hdri,
     };
@@ -256,7 +272,7 @@ pub(super) fn render(
         blob(&images),
         blob(&pixels),
     ];
-    let settings = [exposure as f32, rs.tonemap as f32, bloom.to_f32().min(1.0), rs.lens.to_f32()];
+    let settings = [exposure as f32, rs.tonemap as f32, bloom, lens];
     let mut rgba = vec![0u8; w * h * 4];
     let mut timing = Timings { build_ms: 0.0, trace_ms: 0.0, finish_ms: 0.0, name: [0; 128] };
     let mut err = [0; 16384];
@@ -279,12 +295,16 @@ pub(super) fn render(
         return Err(format!("Metal: {} (use --cpu for the reference renderer)", text(&err)));
     }
     let mut rgb = Vec::with_capacity(w * h * 3);
+    let mut a = Vec::with_capacity(if ctx.clear { w * h } else { 0 });
     for p in rgba.chunks_exact(4) {
         rgb.extend_from_slice(&p[..3]);
+        if ctx.clear {
+            a.push(p[3]);
+        }
     }
     let stats = format!(
         "render backend=metal {w}x{h} spp={spp} bounces={} tris={n} lights={nlights} device=\"{}\" as={:.3}ms trace={:.3}ms finish={:.3}ms",
         ctx.bounces, text(&timing.name), timing.build_ms, timing.trace_ms, timing.finish_ms
     );
-    Ok(Image { w, h, rgb, a: Vec::new(), stats })
+    Ok(Image { w, h, rgb, a, stats })
 }

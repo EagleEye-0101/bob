@@ -5,15 +5,17 @@
 
 use crate::conv::{Shift, Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::{Span, SpanMut, StrSpan, At, AtMut};
-use crate::export::shade;
+use crate::export::{shade, unit_mm, Shaded};
 use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::text::{is, st, Fixed};
+use crate::uv::{sheet, three};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::simd::cmp::SimdPartialOrd;
-use std::simd::{f64x2, f64x4, mask64x4, Select};
+use std::simd::{f32x8, f64x2, f64x4, Select};
 use std::simd::num::SimdFloat;
+use std::simd::StdFloat;
 
 // ------------------------------------------------------------------ geometry
 
@@ -69,6 +71,10 @@ struct Bvh {
     attrs: Vec<TriAttr>,
 }
 
+/// Where the pattern of a piece lies: its centre, its half height, the way its grain runs, and the
+/// way across it that is thinnest.
+type Place = (V3, Real, V3, V3);
+
 /// Deferred BVH nodes as (start, count) and their entry distances.
 type Stack = [(u32, u32, Real); 64];
 
@@ -87,6 +93,12 @@ fn tri_bounds(t: &Tri) -> (V3, V3) {
     (t.p0.min(p1).min(p2), t.p0.max(p1).max(p2))
 }
 
+/// The box and count of two boxes.
+#[inline(always)]
+fn both(a: &(V3, V3, usize), b: &(V3, V3, usize)) -> (V3, V3, usize) {
+    if b.2 > 0 { (a.0.min(b.0), a.1.max(b.1), a.2.plus(b.2)) } else { *a }
+}
+
 fn area_of(lo: V3, hi: V3) -> Real {
     let d = hi.sub(lo);
     if d.x < rl(0.0) {
@@ -96,9 +108,9 @@ fn area_of(lo: V3, hi: V3) -> Real {
 }
 
 /// The ray (o, d) against the triangles of a quad, as lanes: a bit for each that it meets before
-/// tbest (Moller-Trumbore), and u, v and t of each.
+/// tbest (Moller-Trumbore), and u, v and t of each. None when it meets none.
 #[inline(never)]
-fn meet(qd: &Quad, o: V3, d: V3, tbest: Real) -> (u64, [f64; 4], [f64; 4], [f64; 4]) {
+fn meet(qd: &Quad, o: V3, d: V3, tbest: Real) -> Option<(u64, [f64; 4], [f64; 4], [f64; 4])> {
     let p = &qd.p;
     let (dx, dy, dz) = (f64x4::splat(d.x.get()), f64x4::splat(d.y.get()), f64x4::splat(d.z.get()));
     let (pvx, pvy, pvz) = (dy * p[8] - dz * p[7], dz * p[6] - dx * p[8], dx * p[7] - dy * p[6]);
@@ -111,7 +123,11 @@ fn meet(qd: &Quad, o: V3, d: V3, tbest: Real) -> (u64, [f64; 4], [f64; 4], [f64;
     let tt = (p[6] * qx + p[7] * qy + p[8] * qz) * id;
     let (zero, one) = (f64x4::splat(0.0), f64x4::splat(1.0));
     let ok = det.abs().simd_gt(f64x4::splat(1e-14)) & u.simd_ge(zero) & u.simd_le(one) & v.simd_ge(zero) & (u + v).simd_le(one) & tt.simd_gt(f64x4::splat(1e-7)) & tt.simd_lt(f64x4::splat(tbest.get()));
-    (ok.to_bitmask(), u.to_array(), v.to_array(), tt.to_array())
+    let bits = ok.to_bitmask();
+    if bits == 0 {
+        return None;
+    }
+    Some((bits, u.to_array(), v.to_array(), tt.to_array()))
 }
 
 /// Component c of p0, e1, e2 (in that order) of four triangles, as lanes.
@@ -124,11 +140,11 @@ fn lanes(t: &[Tri; 4], c: usize) -> f64x4 {
 /// Each leaf's triangles in quads, and the first quad of each node.
 #[inline(never)]
 fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
-    let mut qs: Vec<Quad> = Vec::with_capacity(tris.len() / 2);
-    let mut first = Vec::with_capacity(nodes.len());
+    let mut qs: Vec<Quad> = room(tris.len() / 2);
+    let mut first = room(nodes.len());
     let z = Tri { p0: V3::zero(), e1: V3::zero(), e2: V3::zero() };
     for nd in nodes {
-        first.push(qs.len().u32_in());
+        first.put(qs.len().u32_in());
         let mut k = nd.start as usize;
         let end = k.plus(nd.count as usize);
         while k < end {
@@ -136,15 +152,15 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
             let mut j = 0;
             while j < 4 && k.plus(j) < end {
                 t[j] = (*tris.at(k.plus(j)));
-                j += 1;
+                j = j.up();
             }
             let mut q = Quad { p: [f64x4::splat(0.0); 9], base: k.u32_in() };
             let mut c = 0;
             while c < 9 {
                 q.p[c] = lanes(&t, c);
-                c += 1;
+                c = c.up();
             }
-            qs.push(q);
+            qs.put(q);
             k = k.plus(4);
         }
     }
@@ -154,18 +170,19 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
 impl Bvh {
     fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>) -> Bvh {
         let n = tris.len();
-        let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(n);
+        let mut boxes: Vec<(V3, V3)> = room(n);
         for t in &tris {
-            boxes.push(tri_bounds(t));
+            boxes.put(tri_bounds(t));
         }
-        let mut idx: Vec<usize> = Vec::with_capacity(n);
-        let mut i = 0;
-        while i < n {
-            idx.push(i);
-            i += 1;
-        }
-        let mut nodes: Vec<Node> = Vec::with_capacity(n);
-        nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
+        let mut idx = iota(n);
+        // Boxes and counts of the bins, and of each bin with those after it. Vectors, as the
+        // compiler unrolls loops over an array of known length.
+        const B: usize = 12;
+        let none = (V3::splat(rl(1e300)), V3::splat(rl(-1e300)), 0usize);
+        let mut bins = filled(B, none);
+        let mut tail = filled(B, none);
+        let mut nodes: Vec<Node> = room(n);
+        nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
         // Work stack: (node index, start, end)
         let mut stack: Vec<(usize, usize, usize)> = vec![(0, 0, n)];
         while let Some((ni, s, e)) = stack.pop() {
@@ -192,7 +209,6 @@ impl Bvh {
                 continue;
             }
             // Binned SAH.
-            const B: usize = 12;
             let mut best_cost = rl(1e300);
             let mut best_axis = 0usize;
             let mut best_split = 0usize;
@@ -201,9 +217,9 @@ impl Bvh {
                 let cl = clo.axis(axis);
                 let ch = chi.axis(axis);
                 if ch - cl > rl(1e-12) {
-                    let mut bc = [0usize; B];
-                    let mut bl = [V3::splat(rl(1e300)); B];
-                    let mut bh = [V3::splat(rl(-1e300)); B];
+                    for b in &mut bins {
+                        *b = none;
+                    }
                     let scale = (B as f64) / (ch - cl);
                     let mut k = s;
                     while k < e {
@@ -213,51 +229,31 @@ impl Bvh {
                         if b >= B {
                             b = B - 1;
                         }
-                        bc[b] = bc[b].plus(1);
-                        (*bl.at_mut(b)) = (*bl.at(b)).min(bx.0);
-                        (*bh.at_mut(b)) = (*bh.at(b)).max(bx.1);
+                        let b = bins.at_mut(b);
+                        *b = (b.0.min(bx.0), b.1.max(bx.1), b.2.plus(1));
                         k += 1;
                     }
-                    let mut slo = [V3::splat(rl(1e300)); B];
-                    let mut shi = [V3::splat(rl(-1e300)); B];
-                    let mut sc = [0usize; B];
-                    let mut a_lo = V3::splat(rl(1e300));
-                    let mut a_hi = V3::splat(rl(-1e300));
-                    let mut a_c = 0usize;
-                    let mut j = 0;
-                    while j < B {
-                        let b = B - 1 - j;
-                        j += 1;
-                        if bc[b] > 0 {
-                            a_lo = a_lo.min(bl[b]);
-                            a_hi = a_hi.max(bh[b]);
-                            a_c = a_c.plus(bc[b]);
-                        }
-                        slo[b] = a_lo;
-                        shi[b] = a_hi;
-                        sc[b] = a_c;
+                    let mut all = none;
+                    let mut b = tail.len();
+                    while b > 0 {
+                        b = b.minus(1);
+                        all = both(&all, bins.at(b));
+                        *tail.at_mut(b) = all;
                     }
-                    let mut l_lo = V3::splat(rl(1e300));
-                    let mut l_hi = V3::splat(rl(-1e300));
-                    let mut lc = 0usize;
-                    let mut b = 0;
-                    while b < B - 1 {
-                        let split = b + 1;
-                        if bc[b] > 0 {
-                            l_lo = l_lo.min(bl[b]);
-                            l_hi = l_hi.max(bh[b]);
-                            lc = lc.plus(bc[b]);
-                        }
-                        let rc = sc[split];
-                        if lc > 0 && rc > 0 {
-                            let cost = area_of(l_lo, l_hi) * (lc.f64_in()) + area_of(slo[split], shi[split]) * (rc.f64_in());
+                    all = none;
+                    let mut split = 1;
+                    while split < B {
+                        all = both(&all, bins.at(split.minus(1)));
+                        let rest = tail.at(split);
+                        if all.2 > 0 && rest.2 > 0 {
+                            let cost = area_of(all.0, all.1) * (all.2.f64_in()) + area_of(rest.0, rest.1) * (rest.2.f64_in());
                             if cost < best_cost {
                                 best_cost = cost;
                                 best_axis = axis;
                                 best_split = split;
                             }
                         }
-                        b += 1;
+                        split = split.up();
                     }
                 }
                 axis += 1;
@@ -268,11 +264,11 @@ impl Bvh {
                     // All centroids coincide: split in the middle.
                     let mid = (s.plus(e)) / 2;
                     let l = nodes.len();
-                    nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-                    nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
+                    nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
+                    nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
                     (*nodes.at_mut(ni)).start = l.u32_in();
-                    stack.push((l, s, mid));
-                    stack.push((l + 1, mid, e));
+                    stack.put((l, s, mid));
+                    stack.put((l + 1, mid, e));
                     continue;
                 }
                 (*nodes.at_mut(ni)).start = s.u32_in();
@@ -300,16 +296,16 @@ impl Bvh {
             }
             let mid = a;
             let l = nodes.len();
-            nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-            nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
+            nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
+            nodes.put(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
             (*nodes.at_mut(ni)).start = l.u32_in();
-            stack.push((l, s, mid));
-            stack.push((l + 1, mid, e));
+            stack.put((l, s, mid));
+            stack.put((l + 1, mid, e));
         }
         // Free the build temporaries before reordering the triangles in place.
         boxes = Vec::new();
         stack = Vec::new();
-        let mut q = vec![0usize; n];
+        let mut q = filled(n, 0usize);
         let mut k = 0;
         while k < n {
             (*q.at_mut((*idx.at(k)))) = k;
@@ -332,12 +328,12 @@ impl Bvh {
             let nd = &(*nodes.at(i));
             if nd.count > 0 { ((*first.at(i)), nd.count) } else { (nd.start / 2, 0) }
         };
-        let mut pairs: Vec<Pair> = Vec::with_capacity(nodes.len() / 2);
+        let mut pairs: Vec<Pair> = room(nodes.len() / 2);
         let mut i = 1;
         while i.plus(1) < nodes.len() {
             let (l, r) = (&(*nodes.at(i)), &(*nodes.at(i.plus(1))));
             let two = |a: Real, b: Real| f64x2::from_array([a.get(), b.get()]);
-            pairs.push(Pair {
+            pairs.put(Pair {
                 b: [two(l.lo.x, r.lo.x), two(l.hi.x, r.hi.x), two(l.lo.y, r.lo.y), two(l.hi.y, r.hi.y), two(l.lo.z, r.lo.z), two(l.hi.z, r.hi.z)],
                 kid: [kid(i), kid(i.plus(1))],
             });
@@ -356,6 +352,9 @@ impl Bvh {
         let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
         let (ox, oy, oz) = (f64x2::splat(o.x.get()), f64x2::splat(o.y.get()), f64x2::splat(o.z.get()));
         let (ix, iy, iz) = (f64x2::splat(inv.x.get()), f64x2::splat(inv.y.get()), f64x2::splat(inv.z.get()));
+        // Which plane of a box the ray meets first on each axis, and which last.
+        let side = |x: Real| if x < rl(0.0) { (1usize, 0usize) } else { (0, 1) };
+        let ((nx, fx), (ny, fy), (nz, fz)) = (side(inv.x), side(inv.y), side(inv.z));
         let mut best: Option<Hit> = None;
         let mut tbest = tmax;
         let mut sp = 0usize;
@@ -366,10 +365,7 @@ impl Bvh {
                 let (mut g, mut left) = (cs as usize, cc as usize);
                 while left > 0 {
                     let qd = &(*self.quads.at(g));
-                    let (ok, u, v, tt) = meet(qd, o, d, tbest);
-                    let mut bits = ok;
-                    if bits != 0 {
-                        let (ua, va, ta) = (u, v, tt);
+                    if let Some((mut bits, ua, va, ta)) = meet(qd, o, d, tbest) {
                         while bits != 0 {
                             let j = bits.trailing_zeros() as usize;
                             bits &= bits.wrapping_sub(1);
@@ -405,18 +401,13 @@ impl Bvh {
                 let pr = &(*self.pairs.at(cs as usize));
                 let lt = |a: f64x2, b: f64x2| a.simd_lt(b).select(a, b);
                 let gt = |a: f64x2, b: f64x2| a.simd_gt(b).select(a, b);
-                let (tx0, tx1) = ((pr.b[0] - ox) * ix, (pr.b[1] - ox) * ix);
-                let (ty0, ty1) = ((pr.b[2] - oy) * iy, (pr.b[3] - oy) * iy);
-                let (tz0, tz1) = ((pr.b[4] - oz) * iz, (pr.b[5] - oz) * iz);
-                let tn = gt(lt(tx0, tx1), gt(lt(ty0, ty1), lt(tz0, tz1)));
-                let tf = lt(gt(tx0, tx1), lt(gt(ty0, ty1), gt(tz0, tz1)));
-                // Entry distance of each box and whether the ray meets it; NaNs from 0 * inf
-                // compare false and keep the box (conservative).
-                let zero = f64x2::splat(0.0);
-                let ok = !tn.simd_gt(tf * f64x2::splat(1.0000001) + f64x2::splat(1e-12)) & tf.simd_gt(zero) & tn.simd_lt(f64x2::splat(tbest.get()));
-                // (With tbest below 1e300, an entry distance below it is a hit.)
-                let m = ok.to_bitmask();
-                let e = gt(tn, zero).to_array();
+                // The distances inside each box, from 0 and to the best hit. NaNs from 0 * inf
+                // leave the other operand.
+                let tn = gt((pr.b[nx % 2] - ox) * ix, gt((pr.b[2 + ny % 2] - oy) * iy, gt((pr.b[4 + nz % 2] - oz) * iz, f64x2::splat(0.0))));
+                let tf = lt((pr.b[fx % 2] - ox) * ix, lt((pr.b[2 + fy % 2] - oy) * iy, lt((pr.b[4 + fz % 2] - oz) * iz, f64x2::splat(tbest.get()))));
+                // Rounding may not lose a box.
+                let m = tn.simd_le(tf * f64x2::splat(1.0000001) + f64x2::splat(1e-12)).to_bitmask();
+                let e = tn.to_array();
                 let (l, r) = (pr.kid[0], pr.kid[1]);
                 if m == 3 {
                     let (near, far, tf) = if e[0] <= e[1] { (l, r, e[1]) } else { (r, l, e[0]) };
@@ -498,6 +489,8 @@ struct Surf {
     ng: V3, // geometric normal, facing the ray's side
     front: bool,
     mat: usize,
+    /// The triangle hit (none for the ground) and where on it.
+    on: (usize, Real, Real),
 }
 
 fn hash3(x: i64, y: i64, z: i64) -> Real {
@@ -510,11 +503,18 @@ fn hash3(x: i64, y: i64, z: i64) -> Real {
     rl((h & 0xFFFFFF) as f64 / 16777216.0)
 }
 
+/// `hash3` out of line, for where it is not called all the time.
+#[inline(never)]
+fn hash(x: i64, y: i64, z: i64) -> Real {
+    hash3(x, y, z)
+}
+
 fn smooth_t(t: Real) -> Real {
     t * t * (3.0 - 2.0 * t)
 }
 
 /// Value noise and its gradient.
+#[inline(never)]
 pub fn value_noise(p: V3) -> (Real, V3) {
     let xi = p.x.floor();
     let yi = p.y.floor();
@@ -548,31 +548,11 @@ pub fn value_noise(p: V3) -> (Real, V3) {
 
 /// Scalar value noise in [0, 1], without the gradient.
 fn noise_v(p: V3) -> Real {
-    let xi = p.x.floor();
-    let yi = p.y.floor();
-    let zi = p.z.floor();
-    let (tx, ty, tz) = (p.x - xi, p.y - yi, p.z - zi);
-    let (fx, fy, fz) = (smooth_t(tx), smooth_t(ty), smooth_t(tz));
-    let (x, y, z) = (xi.to_i64_in() as i64, yi.to_i64_in() as i64, zi.to_i64_in() as i64);
-    let c000 = hash3(x, y, z);
-    let c100 = hash3(x.plus(1), y, z);
-    let c010 = hash3(x, y.plus(1), z);
-    let c110 = hash3(x.plus(1), y.plus(1), z);
-    let c001 = hash3(x, y, z.plus(1));
-    let c101 = hash3(x.plus(1), y, z.plus(1));
-    let c011 = hash3(x, y.plus(1), z.plus(1));
-    let c111 = hash3(x.plus(1), y.plus(1), z.plus(1));
-    let k1 = c100 - c000;
-    let k2 = c010 - c000;
-    let k3 = c001 - c000;
-    let k4 = c110 - c010 - k1;
-    let k5 = c011 - c001 - k2;
-    let k6 = c101 - c001 - k1;
-    let k7 = c111 - c011 - c101 + c001 - k4;
-    c000 + k1 * fx + k2 * fy + k3 * fz + k4 * fx * fy + k5 * fy * fz + k6 * fz * fx + k7 * fx * fy * fz
+    value_noise(p).0
 }
 
 /// Fractal noise in [0, 1] and its gradient.
+#[inline(never)]
 fn fbm_d(p: V3, oct: usize) -> (Real, V3) {
     let mut s = rl(0.0);
     let mut g = V3::zero();
@@ -593,18 +573,9 @@ fn fbm_d(p: V3, oct: usize) -> (Real, V3) {
     (s * k, g.mul(k))
 }
 
+/// `fbm_d` without the gradient.
 fn fbm(p: V3, oct: usize) -> Real {
-    let mut s = rl(0.0);
-    let mut a = rl(0.5);
-    let mut q = p;
-    let mut i = 0;
-    while i < oct {
-        s += a * noise_v(q);
-        q = q.mul(rl(2.03)).add(vf(1.7, 9.2, 3.1));
-        a *= 0.5;
-        i += 1;
-    }
-    s * (1.0 / (1.0 - 2.0 * a))
+    fbm_d(p, oct).0
 }
 
 fn voronoi(p: V3) -> Real {
@@ -612,31 +583,20 @@ fn voronoi(p: V3) -> Real {
     let yi = (p.y.floor()).to_i64_in() as i64;
     let zi = (p.z.floor()).to_i64_in() as i64;
     let mut best = rl(1e9);
-    let mut dx = -1;
-    while dx <= 1 {
-        let mut dy = -1;
-        while dy <= 1 {
-            let mut dz = -1;
-            while dz <= 1 {
-                let cx = xi.plus(dx);
-                let cy = yi.plus(dy);
-                let cz = zi.plus(dz);
-                let fp = v3(
-                    cx.f64_in() + hash3(cx, cy, cz),
-                    cy.f64_in() + hash3(cy, cz, cx.plus(7)),
-                    cz.f64_in() + hash3(cz, cx, cy.plus(13)),
-                );
-                let d = fp.sub(p).len();
-                if d < best {
-                    best = d;
-                }
-                dz += 1;
-            }
-            dy += 1;
-        }
-        dx += 1;
+    let mut i = 0;
+    while i < 27 {
+        let cx = xi.plus((i / 9).minus(1));
+        let cy = yi.plus((i / 3 % 3).minus(1));
+        let cz = zi.plus((i % 3).minus(1));
+        let fp = v3(
+            cx.f64_in() + hash3(cx, cy, cz),
+            cy.f64_in() + hash3(cy, cz, cx.plus(7)),
+            cz.f64_in() + hash3(cz, cx, cy.plus(13)),
+        );
+        best = fmin(best, fp.sub(p).len2());
+        i = i.plus(1);
     }
-    clamp(best, rl(0.0), rl(1.0))
+    fmin(best.sqrt(), rl(1.0))
 }
 
 /// Mortar lines of the brick pattern, in pattern space.
@@ -649,8 +609,18 @@ fn mortar(q: V3) -> bool {
     bx - bx.floor() < m || q.z - row < m * 2.0 || (by - by.floor() < m && (q.y.abs() > rl(1e-9)))
 }
 
-/// Scalar pattern in [0, 1] for shader kind `kind` (an SH_ constant).
-fn pattern(kind: u8, p: V3, scale: Real) -> Real {
+/// The point p in pattern space. Of bricks, a flat face with the normal n that lies exactly on a
+/// joint is moved half a brick along n: all of the face, say the ground at z = 0, would be mortar.
+#[inline(never)]
+fn pattern_at(p: V3, scale: Real, n: V3, brick: bool) -> V3 {
+    let q = p.mul(scale).add(V3::splat(rl(1.234e-4)));
+    let f = |x: Real, n: Real| if brick && n.abs() > rl(0.99999) && x - x.floor() < rl(2.5e-4) { x + 0.5 } else { x };
+    v3(f(q.x, n.x), f(q.y, n.y), f(q.z, n.z))
+}
+
+/// Scalar pattern in [0, 1] for shader kind `kind` (an SH_ constant). From `far` the fibres of wood
+/// are not told apart, and it takes their mean.
+fn pattern(kind: u8, p: V3, scale: Real, far: bool) -> Real {
     // The tiny offset keeps faces lying exactly on a cell boundary (the
     // ground plane at z = 0) from flickering between two cells.
     let q = p.mul(scale).add(V3::splat(rl(1.234e-4)));
@@ -670,16 +640,20 @@ fn pattern(kind: u8, p: V3, scale: Real) -> Real {
             (1.0 - t.sin().abs()).powi(6) * 0.85 + 0.15 * fbm(q.mul(rl(3.0)), 3)
         }
         SH_WOOD => {
-            // Rings around an axis along x, offset from the part: boards
-            // show long flat-sawn grain instead of a target pattern.
-            let r = ((q.y + 3.7) * (q.y + 3.7) + (q.z * 1.6 + 2.3) * (q.z * 1.6 + 2.3)).sqrt() + 0.5 * fbm(q.hadamard(vf(0.15, 0.8, 0.8)), 4) + 0.1 * fbm(q.mul(rl(0.6)), 2);
-            let f = r * 3.0;
+            // Rings around an axis along x, offset from the part: boards show long flat-sawn grain
+            // instead of a target pattern. The rings wander slowly, which draws the pointed arches.
+            let r = ((q.y + 3.7) * (q.y + 3.7) + (q.z * 1.6 + 2.3) * (q.z * 1.6 + 2.3)).sqrt() + 0.8 * fbm(q.hadamard(vf(0.35, 0.7, 0.7)), 3);
+            let f = r * 8.0;
             let ring = f - f.floor();
-            // Even earlywood with a thin dark latewood line near the end of each ring, and fine
-            // streaks along the grain. A ramp across the whole ring reads as ripples, not wood.
-            let late = clamp(1.0 - (ring - 0.82).abs() / 0.1, rl(0.0), rl(1.0));
-            let streak = fbm(q.hadamard(vf(0.4, 12.0, 12.0)), 3);
-            late * late * 0.75 + 0.25 * streak
+            // Wood darkens toward the end of each ring and starts pale again; no two rings are the
+            // same. Along the grain run fibres and short dark pores.
+            let late = ring * ring * ring * smooth_step(rl(1.0), rl(0.9), ring) * (0.4 + 0.6 * hash(f.floor().to_i64_in(), 5, 9));
+            if far {
+                return 0.75 * late + 0.16;
+            }
+            let fibre = noise_v(q.hadamard(vf(0.8, 24.0, 24.0))) * 0.6 + noise_v(q.hadamard(vf(2.0, 80.0, 80.0))) * 0.4;
+            let pore = smooth_step(rl(0.7), rl(0.85), noise_v(q.hadamard(vf(7.0, 130.0, 130.0))));
+            clamp(0.75 * late + 0.55 * (fibre - 0.25) + 0.3 * pore, rl(0.0), rl(1.0))
         }
         SH_BRICK => {
             if mortar(q) {
@@ -709,10 +683,10 @@ struct Mat {
     rough: Real,
     transmission: Real,
     ior: Real,
+    f0: Real, // share of light a non-metal mirrors head on
     clearcoat: Real,
     sheen: Real,
     emit: V3,
-    alpha: Real,
     cc_a: Real, // clearcoat GGX alpha
     edge: V3,   // metal edge tint, zero = Schlick
     asp: Real,  // anisotropy: alpha along the brush frame's t is a / asp, along b a * asp
@@ -721,22 +695,34 @@ struct Mat {
 }
 
 /// Floor boards `w` wide along x, 7 times as long, rows staggered: each board shifts the grain
-/// (returned point) and its tone; joints are thin dark lines blended over the pixel footprint.
+/// (returned point) and its tone; joints are thin dark lines blended over the pixel footprint. With
+/// `w` below 0 the boards are glued to one piece: as long as that, hardly a joint, and closer in tone.
 #[inline(never)]
 fn planks(p: V3, w: Real, fp: Real) -> (V3, Real, Real) {
-    let len = w * 7.0;
+    let glued = w < rl(0.0);
+    let w = w.abs();
+    let len = w * if glued { 1e4 } else { 7.0 };
     let j = (p.y / w).floor();
-    let u = p.x / len + hash3(j.to_i64_in(), 3, 11);
-    let h = hash3(u.floor().to_i64_in(), j.to_i64_in(), 5);
+    let u = p.x / len + hash(j.to_i64_in(), 3, 11);
+    let h = hash(u.floor().to_i64_in(), j.to_i64_in(), 5);
     let (fy, fx) = ((p.y / w - j) * w, (u - u.floor()) * len);
     let e = fmin(fmin(fy, w - fy), fmin(fx, len - fx));
     let h7 = h * 7.0;
-    (p.add(v3(h * 40.0, (h7 - h7.floor()) * 4.0, h)), 0.8 + 0.35 * h, 1.0 - smooth_step(rl(0.0008), rl(0.0008) + fp + 1e-4, e))
+    let gap = 1.0 - smooth_step(rl(0.0008), rl(0.0008) + fp + 1e-4, e);
+    let p = p.add(v3(h * 40.0, (h7 - h7.floor()) * 4.0, h));
+    if glued { (p, 0.88 + 0.24 * h, gap * 0.25) } else { (p, 0.8 + 0.35 * h, gap) }
+}
+
+/// The axes of a pattern whose x runs along `x`, a unit vector, and its z near `up`.
+#[inline(never)]
+fn grain(x: V3, up: V3) -> [V3; 3] {
+    let y = up.cross(x).norm_in();
+    [x, y, x.cross(y)]
 }
 
 /// `tex` = (part centre, half height): patterns live in object space so
 /// they stick to the part, and the gradient spans the part's height.
-fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, imgs: &Vec<Img>) -> (Mat, V3) {
+fn eval_material(m: &Material, pw: V3, n: V3, tex: &Place, d: V3, fp: Real, imgs: &Vec<Img>, uv: &[V3; 3]) -> (Mat, V3) {
     let mut base = m.color;
     let mut rough = m.roughness;
     let mut metallic = m.metallic;
@@ -745,21 +731,22 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
     if m.sk != 0 {
         let k = m.sk;
         let mut p = pw.sub(tex.0);
+        // Wood and marble run along the piece, however it lies.
+        let ax = if k == SH_WOOD || k == SH_MARBLE { grain(tex.2, tex.3) } else { AXES };
+        if k == SH_WOOD || k == SH_MARBLE {
+            p = v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2]));
+        }
         let (mut pt, mut gap) = (rl(1.0), rl(0.0));
-        if m.snow > rl(0.0) && k == SH_WOOD {
+        if m.snow != rl(0.0) && k == SH_WOOD {
             (p, pt, gap) = planks(p, m.snow, fp);
         }
         // Noise, and the stone inside bricks, come with exact gradients for the bump below.
-        let q = p.mul(m.shader_scale).add(V3::splat(rl(1.234e-4)));
+        let q = pattern_at(p, m.shader_scale, n, k == SH_BRICK);
         let mut iv = rl(0.0);
         let (s, gn) = if k == SH_GRADIENT {
             (clamp(0.5 + 0.5 * p.z / fmax(tex.1, rl(1e-9)), rl(0.0), rl(1.0)), V3::zero())
         } else if k == SH_NOISE || k == SH_ALPINE {
-            if m.bump > rl(0.0) {
-                fbm_d(q, 5)
-            } else {
-                (fbm(q, 5), V3::zero())
-            }
+            fbm_d(q, 5)
         } else if k == SH_RIPPLE {
             if m.bump > rl(0.0) {
                 // Water: wave crests run across the view, so slopes tilt toward the eye and
@@ -773,17 +760,11 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
                 (rl(0.0), V3::zero())
             }
         } else if k == SH_BRICK {
-            if m.bump > rl(0.0) {
-                let (v, g) = fbm_d(q.mul(rl(3.0)), 3);
-                iv = 0.15 * v;
-                (if mortar(q) { rl(1.0) } else { iv }, g.mul(rl(0.45)))
-            } else {
-                let v = fbm(q.mul(rl(3.0)), 3);
-                iv = 0.15 * v;
-                (if mortar(q) { rl(1.0) } else { iv }, V3::zero())
-            }
+            let (v, g) = fbm_d(q.mul(rl(3.0)), 3);
+            iv = 0.15 * v;
+            (if mortar(q) { rl(1.0) } else { iv }, g.mul(rl(0.45)))
         } else {
-            (pattern(k, p, m.shader_scale), V3::zero())
+            (pattern(k, p, m.shader_scale, fp * m.shader_scale > rl(0.08)), V3::zero())
         };
         base = m.color.lerp(m.color2, s).mul(pt * (1.0 - 0.8 * gap));
         rough += (0.9 - rough) * gap;
@@ -814,20 +795,20 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             let (iu, iv) = (u.floor().to_i64_in(), v.floor().to_i64_in());
             let f = (tex.0.x * 7.3 + tex.0.y * 3.1 + (if side { n.x } else { n.y * 2.0 }).signum() * 5.0).to_i64_in();
             let lit = if m.lit > rl(0.0) { m.lit } else { rl(0.5) };
-            let g = (u / (2.0 + 7.0 * hash3(iv, f, 7)).floor()).floor().to_i64_in();
-            let on = hash3(g, iv, f) < lit || hash3(iv, f, 3) < lit * 0.3;
-            let hb = hash3(g, iv, f.plus(1));
+            let g = (u / (2.0 + 7.0 * hash(iv, f, 7)).floor()).floor().to_i64_in();
+            let on = hash(g, iv, f) < lit || hash(iv, f, 3) < lit * 0.3;
+            let hb = hash(g, iv, f.plus(1));
             let bright = 0.15 + 0.85 * hb * hb * hb;
             let glass = fu > rl(0.1) && fu < rl(0.9) && fv > rl(0.3);
             let ga = rl(0.56);
             let a1 = smooth_step(rl(0.3), rl(1.5), fp * sc);
             let a2 = smooth_step(rl(1.5), rl(6.0), fp * sc);
-            let hw = hash3(iu, iv, f);
+            let hw = hash(iu, iv, f);
             let e_det = if on && glass && hw > rl(0.1) { bright * (0.75 + 0.35 * fv) * (0.6 + 0.4 * hw) } else { rl(0.0) };
             let e_run = if on { bright * ga * 0.73 } else { rl(0.0) };
             let e = e_det + (e_run - e_det) * a1;
             let e = e + ((lit + (1.0 - lit) * lit * 0.3) * 0.36 * ga * 0.73 - e) * a2;
-            let tint = vf(1.0, 0.72, 0.45).lerp(vf(0.82, 0.92, 1.0), 0.7 * hash3(f, 1, 2) + 0.3 * hash3(g, iv, 5));
+            let tint = vf(1.0, 0.72, 0.45).lerp(vf(0.82, 0.92, 1.0), 0.7 * hash(f, 1, 2) + 0.3 * hash(g, iv, 5));
             emit = m.emissive.hadamard(tint).mul(m.emission_strength * e);
             let gl = (if glass { rl(1.0) } else { rl(0.0) }) * (1.0 - a1) + ga * a1;
             base = m.color.lerp(m.color2, gl);
@@ -837,7 +818,8 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
         if k == SH_MARBLE || k == SH_WOOD {
             rough = clamp(rough + (s - 0.5) * 0.1, rl(0.02), rl(1.0));
         }
-        if m.bump > rl(0.0) {
+        // The grain of wood is too fine to be felt from afar, or in light scattered from it.
+        if m.bump > rl(0.0) && (k != SH_WOOD || fp * m.shader_scale < rl(0.2)) {
             let e = 0.5 / fmax(m.shader_scale, rl(1e-3)) * 0.05;
             let g = if k == SH_NOISE || k == SH_ALPINE || k == SH_RIPPLE {
                 gn.mul(m.shader_scale)
@@ -851,14 +833,18 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
                 v3(at(vf(1.0, 0.0, 0.0)), at(vf(0.0, 1.0, 0.0)), at(vf(0.0, 0.0, 1.0)))
             } else {
                 v3(
-                    (pattern(k, p.add(v3(e, rl(0.0), rl(0.0))), m.shader_scale) - s) / e,
-                    (pattern(k, p.add(v3(rl(0.0), e, rl(0.0))), m.shader_scale) - s) / e,
-                    (pattern(k, p.add(v3(rl(0.0), rl(0.0), e)), m.shader_scale) - s) / e,
+                    (pattern(k, p.add(v3(e, rl(0.0), rl(0.0))), m.shader_scale, false) - s) / e,
+                    (pattern(k, p.add(v3(rl(0.0), e, rl(0.0))), m.shader_scale, false) - s) / e,
+                    (pattern(k, p.add(v3(rl(0.0), rl(0.0), e)), m.shader_scale, false) - s) / e,
                 )
             };
+            let g = ax[0].mul(g.x).add(ax[1].mul(g.y)).add(ax[2].mul(g.z));
             let gt = g.sub(n.mul(g.dot(n)));
             nn = n.sub(gt.mul(m.bump * 0.02 / fmax(m.shader_scale, rl(1e-3)) * m.shader_scale)).norm_in();
         }
+    }
+    if m.fin > FN_NONE && fp * m.fin_k < rl(0.3) {
+        (base, rough, nn) = finish(m, pw.sub(tex.0), tex, fp, base, rough, nn);
     }
     if m.fx.y > rl(0.0) {
         (base, rough, nn) = wear(m.fx.y, pw.sub(tex.0), fp, base, rough, nn);
@@ -867,8 +853,9 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
         // Smudges a few cm across with finer streaks inside, on a lattice off the axes.
         rough += m.rough_var * 0.3 * smooth_step(rl(0.3), rl(0.85), fbm(turn(pw.sub(tex.0)).mul(rl(30.0)), 5));
     }
-    if m.ti != [0; 3] {
-        (base, rough, nn) = photo(m, imgs, pw, nn, base, rough);
+    let mut coat = m.clearcoat;
+    if m.ti != [0; 5] {
+        (base, rough, nn, coat) = photo(m, imgs, pw, nn, base, rough, uv, &mut emit);
     }
     (
         Mat {
@@ -877,10 +864,10 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             rough: clamp(rough, rl(0.02), rl(1.0)),
             transmission: clamp(m.transmission, rl(0.0), rl(1.0)),
             ior: fmax(m.ior, rl(1.0001)),
-            clearcoat: clamp(m.clearcoat, rl(0.0), rl(1.0)),
+            f0: head_on(m.ior),
+            clearcoat: clamp(coat, rl(0.0), rl(1.0)),
             sheen: clamp(m.sheen, rl(0.0), rl(1.0)),
             emit,
-            alpha: clamp(m.alpha, rl(0.0), rl(1.0)),
             cc_a: rl(0.0025),
             edge: m.edge,
             asp: if m.aniso <= rl(0.0) { rl(1.0) } else { (1.0 - 0.9 * clamp(m.aniso, rl(0.0), rl(1.0))).sqrt() },
@@ -896,31 +883,49 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
 }
 
 /// Photo textures on material m at world point p with normal n: colour times `color`,
-/// roughness, and heights one texel apart along the two tangents tilting the normal.
+/// roughness, clearcoat weight, and heights one texel apart along the two tangents or a normal map
+/// tilting the normal. They lie by `uv` (see `Ctx::uv`) if the surface has it, else boxed.
+/// The light the surface gives off, `emit`, shows the picture too.
 #[inline(never)]
-fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real) -> (V3, Real, V3) {
-    let t = |k: usize, off: V3| tri(imgs, (*m.ti.at(k)) as usize, p, off, n, m.tscale);
-    let mut r = (base, rough, n);
+fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real, uv: &[V3; 3], emit: &mut V3) -> (V3, Real, V3, Real) {
+    let t = |k: usize, off: V3| tri(imgs, (*m.ti.at(k)) as usize, p, off, n, if m.tscale < rl(0.0) { rl(1.0) } else { m.tscale }, uv);
+    let mut r = (base, rough, n, m.clearcoat);
     if m.ti[0] > 0 {
-        r.0 = t(0, V3::zero()).hadamard(m.color);
+        let c = t(0, V3::zero());
+        r.0 = c.hadamard(m.color);
+        *emit = emit.hadamard(c);
     }
     if m.ti[1] > 0 {
         r.1 = t(1, V3::zero()).lum();
     }
-    if m.ti[2] > 0 {
-        let (t1, t2) = onb(n);
-        let h0 = t(2, V3::zero()).lum();
-        r.2 = n.sub(t1.mul(t(2, t1).lum() - h0).add(t2.mul(t(2, t2).lum() - h0)).mul(m.bump)).norm_in();
+    if m.ti[3] > 0 {
+        r.3 = t(3, V3::zero()).lum();
+    }
+    let k = if m.ti[4] > 0 { 4 } else { 2 };
+    if m.ti[k] > 0 {
+        let (t1, t2) = if uv[0].z > rl(0.0) { (uv[1], uv[2]) } else { onb(n) };
+        let c = t(k, V3::zero());
+        // Slopes along the tangents: of a normal map (OpenGL style, v up), or of the heights.
+        let g = if k == 4 {
+            let s = (if m.bump > rl(0.0) { m.bump } else { rl(1.0) }) / fmax(c.z - 0.5, rl(1e-3));
+            v3((0.5 - c.x) * s, (0.5 - c.y) * s, rl(1.0))
+        } else {
+            v3(t(k, t1).lum() - c.lum(), t(k, t2).lum() - c.lum(), m.bump)
+        };
+        r.2 = n.sub(t1.mul(g.x).add(t2.mul(g.y)).mul(g.z)).norm_in();
     }
     r
 }
 
 /// Triplanar (box) lookup of picture i (1-based) at world point p moved by `off` texels: one
 /// planar projection per axis, tiles s metres wide and as tall as the picture's aspect, blended
-/// by the normal so seams fade where faces turn.
+/// by the normal so seams fade where faces turn. A surface with UVs has it by those.
 #[inline(never)]
-fn tri(imgs: &Vec<Img>, i: usize, p: V3, off: V3, n: V3, s: Real) -> V3 {
+fn tri(imgs: &Vec<Img>, i: usize, p: V3, off: V3, n: V3, s: Real, uv: &[V3; 3]) -> V3 {
     let im = &(*imgs.at(i.minus(1)));
+    if uv[0].z > rl(0.0) {
+        return sheet(im, uv, off);
+    }
     let p = p.add(off.mul(s / im.w.f64_in())).mul(1.0 / s);
     let a = n.hadamard(n);
     let a = a.hadamard(a);
@@ -941,13 +946,59 @@ fn texel(im: &Img, u: Real, v: Real) -> V3 {
     let (w, h) = (rl(im.w.f64_in()), rl(im.h.f64_in()));
     let v = v * w / h;
     let (x, y) = ((u - u.floor()) * w, (v.floor() + 1.0 - v) * h);
-    v3(bil(&im.px, im.w, im.h, x, y, 0), bil(&im.px, im.w, im.h, x, y, 1), bil(&im.px, im.w, im.h, x, y, 2))
+    bil(&im.px, im.w, im.h, x, y)
 }
 
 /// q turned by a fixed rotation, so noise lattices run off the axes of flat faces.
 #[inline(never)]
 fn turn(q: V3) -> V3 {
     v3(0.8 * q.y + 0.6 * q.z, 0.36 * q.y - 0.8 * q.x - 0.48 * q.z, 0.64 * q.z - 0.6 * q.x - 0.48 * q.y)
+}
+
+/// A gradient on the lattice of `turn`, back on the axes of the surface.
+#[inline(never)]
+fn unturn(g: V3) -> V3 {
+    v3(-0.8 * g.y - 0.6 * g.z, 0.8 * g.x + 0.36 * g.y - 0.48 * g.z, 0.6 * g.x - 0.48 * g.y + 0.64 * g.z)
+}
+
+/// What keeps a real surface from looking computed. All are a little uneven: in lumps, `fin_k` to a
+/// unit of length, the colour and gloss drift and the surface swells, so that reflections waver. Cloth has its
+/// threads, over and under, each a little different.
+/// `fp` is the pixel's footprint, which hides what is finer.
+#[inline(never)]
+fn finish(m: &Material, p: V3, at: &Place, fp: Real, base: V3, rough: Real, n: V3) -> (V3, Real, V3) {
+    let q = turn(p).mul(m.fin_k);
+    let (v, mut g) = fbm_d(q, 3);
+    let v = v - 0.5;
+    if m.fin == FN_SOLID {
+        let gt = unturn(g).mul(rl(0.02));
+        return (base.mul(1.0 + 0.4 * v), rough + (0.2 + rough) * fmax(v, rl(-0.1)), n.sub(gt).norm());
+    }
+    let mut tone = 1.0 + 0.5 * v;
+    // Threads to a unit of length, and how far off a pixel can tell them apart.
+    let k = m.fin_k * 40.0;
+    let near = clamp(1.5 - fp * k * 6.0, rl(0.0), rl(1.0));
+    // The threads run along the piece and across it, on the side the surface faces most.
+    let (mut s, mut t) = (at.2, at.3.cross(at.2));
+    let up = s.cross(t);
+    if n.dot(s).abs() > rl(0.7) {
+        s = up;
+    } else if n.dot(t).abs() > rl(0.7) {
+        t = up;
+    }
+    let (x, y) = (p.dot(s) * k, p.dot(t) * k);
+    let (i, j) = (x.floor(), y.floor());
+    // Every other crossing the thread along t lies on top. c goes across the upper thread, -1/2 to
+    // 1/2, and d along it.
+    let (mut c, mut d, mut id) = (x - i - 0.5, y - j - 0.5, i);
+    if (i + j) * 0.5 != ((i + j) * 0.5).floor() {
+        (c, d, id) = (d, c, j + 0.5);
+        (s, t) = (t, s);
+    }
+    let (cc, dd) = (1.0 - 4.0 * c * c, 1.0 - 1.6 * d * d);
+    g = unturn(g).mul(rl(0.02)).sub(s.mul(4.0 * c * dd).add(t.mul(1.6 * d * cc)).mul(near));
+    tone += near * (0.5 * cc * dd - 0.3 + 0.3 * (hash((id * 2.0).to_i64_in(), 1, 23) - 0.5));
+    (base.mul(tone), rough, n.sub(g.sub(n.mul(g.dot(n)))).norm())
 }
 
 /// Use marks: smudges dull the gloss and tone in patches; a fine ripple, three octaves of noise
@@ -957,7 +1008,7 @@ fn turn(q: V3) -> V3 {
 fn wear(w: Real, q: V3, fp: Real, base: V3, rough: Real, n: V3) -> (V3, Real, V3) {
     let sm = fbm(q.mul(rl(25.0)).add(vf(3.1, 7.7, 1.3)), 4);
     let g = fbm_d(turn(q).mul(rl(250.0)), 3).1;
-    let g = v3(-0.8 * g.y - 0.6 * g.z, 0.8 * g.x + 0.36 * g.y - 0.48 * g.z, 0.6 * g.x - 0.48 * g.y + 0.64 * g.z);
+    let g = unturn(g);
     let gt = g.sub(n.mul(g.dot(n)));
     (base.mul(1.0 - 0.12 * w * sm), rough + w * 0.25 * smooth_step(rl(0.4), rl(0.8), sm), n.sub(gt.mul(w * 0.02 * clamp(1.0 - fp * 500.0, rl(0.0), rl(1.0)))).norm_in())
 }
@@ -989,9 +1040,18 @@ fn smith_g1(nv: Real, a: Real) -> Real {
     2.0 * nv / (nv + (a2 + (1.0 - a2) * nv * nv).sqrt())
 }
 
-fn schlick(f0: V3, c: Real) -> V3 {
+/// Reflectance of a non-metal head on, by its ior: 4 % from the default 1.45 to 1.5, exact above,
+/// and down to nothing at ior 1, where no surface shows.
+fn head_on(ior: Real) -> Real {
+    let i = fmax(ior, rl(1.0));
+    let r = (i - 1.0) / (i + 1.0);
+    fmax(fmin(1.186 * r * r, rl(0.04)), r * r)
+}
+
+/// Schlick's Fresnel, up to white at grazing angles unless metallic `me` is 0 and f0 under 2 %.
+fn schlick(f0: V3, c: Real, me: Real) -> V3 {
     let k = (1.0 - clamp(c, rl(0.0), rl(1.0))).pow5();
-    f0.add(V3::splat(rl(1.0)).sub(f0).mul(k))
+    f0.add(V3::splat(fmin(50.0 * f0.max_comp() + me, rl(1.0))).sub(f0).mul(k))
 }
 
 fn fresnel_dielectric(cos_i: Real, eta: Real) -> Real {
@@ -1063,33 +1123,34 @@ fn aniso_dg(n: V3, h: V3, v: V3, a: Real, asp: Real, bt: V3) -> (Real, Real) {
     (1.0 / (PI * ax * ay * k * k + 1e-30), 2.0 * vz / (vz + (vx * vx + vy * vy + vz * vz).sqrt()))
 }
 
-/// Opaque BSDF value * cos for directions wo (to viewer) and wi (to light).
-fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
+/// Opaque BSDF value * cos for directions wo (to viewer) and wi (to light), and what `pdf_opaque`
+/// needs of it: the half vector and the pdf of the specular lobe.
+fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> (V3, (V3, Real)) {
     let nl = n.dot(wi);
     let nv = n.dot(wo);
     if nl <= rl(0.0) || nv <= rl(0.0) {
-        return V3::zero();
+        return (V3::zero(), (n, rl(0.0)));
     }
     if m.lam {
-        return m.base.mul(nl / PI);
+        return (V3::splat(nl / PI), (n, rl(0.0)));
     }
     let h = wo.add(wi).norm_in();
     let nh = fmax(n.dot(h), rl(0.0));
     let vh = fmax(wo.dot(h), rl(0.0));
     let a = m.rough * m.rough;
-    let f0 = V3::splat(rl(0.04)).lerp(m.base, m.metallic);
-    let mut f = schlick(f0, vh);
+    let f0 = V3::splat(m.f0).lerp(m.base, m.metallic);
+    let mut f = schlick(f0, vh, m.metallic);
     if m.metallic > rl(0.0) && m.edge.max_comp() > rl(0.0) {
         let b = m.base;
-        f = schlick(V3::splat(rl(0.04)), vh).lerp(v3(fresnel_metal(vh, b.x, m.edge.x), fresnel_metal(vh, b.y, m.edge.y), fresnel_metal(vh, b.z, m.edge.z)), m.metallic);
+        f = schlick(V3::splat(m.f0), vh, m.metallic).lerp(v3(fresnel_metal(vh, b.x, m.edge.x), fresnel_metal(vh, b.y, m.edge.y), fresnel_metal(vh, b.z, m.edge.z)), m.metallic);
     }
-    let (d, g) = if m.asp < rl(1.0) {
+    let (d, gi, go) = if m.asp < rl(1.0) {
         let (d, go) = aniso_dg(n, h, wo, a, m.asp, m.bt);
-        (d, go * aniso_dg(n, h, wi, a, m.asp, m.bt).1)
+        (d, aniso_dg(n, h, wi, a, m.asp, m.bt).1, go)
     } else {
-        (ggx_d(nh, a), smith_g1(nl, a) * smith_g1(nv, a))
+        (ggx_d(nh, a), smith_g1(nl, a), smith_g1(nv, a))
     };
-    let mut spec = f.mul(d * g / (4.0 * nv * nl + 1e-12));
+    let mut spec = f.mul(d * (gi * go) / (4.0 * nv * nl + 1e-12));
     if m.metallic > rl(0.0) {
         // Multiple scattering (Turquin 2019): single-scatter GGX loses up to 70% of the light
         // on rough metal. e = directional albedo for F = 1, a polynomial fit (7%) in r and nv.
@@ -1103,8 +1164,10 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
     let kd = V3::splat(rl(1.0)).sub(f).mul(1.0 - m.metallic);
     let mut diff = m.base.hadamard(kd).mul(1.0 / PI);
     if m.sheen > rl(0.0) {
-        let s = (1.0 - vh).pow5() * m.sheen;
-        diff = diff.add(m.base.mul(s / PI));
+        // Fuzz (Estevez and Kulla's distribution, alpha 0.5): fibres that stand off the cloth catch
+        // light from behind and at its edge.
+        let s = (1.0 - nh * nh) / (PI * (nl + nv - nl * nv));
+        diff = diff.add(m.base.lerp(V3::splat(rl(1.0)), rl(0.1)).mul(s * m.sheen * 0.45));
     }
     let mut out = diff.add(spec).mul(nl);
     if m.clearcoat > rl(0.0) {
@@ -1114,7 +1177,7 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
         let gc = smith_g1(nl, ac) * smith_g1(nv, ac);
         out = out.mul(1.0 - fc * m.clearcoat).add(V3::splat(m.clearcoat * fc * dc * gc / (4.0 * nv * nl + 1e-12) * nl));
     }
-    out
+    (out, (h, d * go / (4.0 * fmax(nv, rl(1e-6)))))
 }
 
 /// Lobe selection probabilities (diffuse, specular, clearcoat) for sampling.
@@ -1123,7 +1186,7 @@ fn lobe_probs(m: &Mat, nv: Real) -> (Real, Real, Real) {
     if m.lam {
         return (rl(1.0), rl(0.0), rl(0.0));
     }
-    let f0 = V3::splat(rl(0.04)).lerp(m.base, m.metallic).lum();
+    let f0 = V3::splat(m.f0).lerp(m.base, m.metallic).lum();
     let fw = (1.0 - clamp(nv, rl(0.0), rl(1.0))).pow5();
     let ws = f0 + (1.0 - f0) * fw;
     let wd = (1.0 - m.metallic) * m.base.lum();
@@ -1159,23 +1222,16 @@ fn ggx_sample_vndf(n: V3, tb: (V3, V3), wo: V3, a: Real, ay: Real, u1: Real, u2:
     t.mul(ne.x).add(b.mul(ne.y)).add(n.mul(ne.z)).norm_in()
 }
 
-fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real)) -> Real {
+/// Pdf of wi when the lobes are sampled with probabilities `lp`; `of` is from `eval_opaque`.
+fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real), of: (V3, Real)) -> Real {
     let nl = n.dot(wi);
     if nl <= rl(0.0) {
         return rl(0.0);
     }
     let (pd, ps, pc) = lp;
-    let h = wo.add(wi).norm_in();
-    let a = m.rough * m.rough;
-    let mut p = pd * nl / PI
-        + ps * if m.asp < rl(1.0) {
-            let (d, g) = aniso_dg(n, h, wo, a, m.asp, m.bt);
-            d * g / (4.0 * fmax(n.dot(wo), rl(1e-6)))
-        } else {
-            ggx_pdf(n, wo, h, a)
-        };
+    let mut p = pd * nl / PI + ps * of.1;
     if pc > rl(0.0) {
-        p += pc * ggx_pdf(n, wo, h, m.cc_a);
+        p += pc * ggx_pdf(n, wo, of.0, m.cc_a);
     }
     p
 }
@@ -1211,9 +1267,26 @@ struct RLight {
     cos_max: Real, // sun: cosine of the disk's angular radius (1 = delta)
     le: V3,       // emitted radiance of area / sun disk
     camera: bool, // visible to camera rays (world sun disk)
+    soft: u8,     // area: 1 a softbox, brightest in the middle, that fades to its edges; 2 a window with bars
 }
 
-fn prep_light(l: &Light, camera: bool) -> RLight {
+/// How bright an area light is at (u, v), each -1 to 1 across it; 1 on average.
+#[inline(never)]
+fn glare(l: &RLight, u: Real, v: Real) -> Real {
+    let f = |x: Real| 1.0 - x * x * x * x;
+    let k = f(u) * f(v) * 1.5625;
+    if l.soft == 0 {
+        rl(1.0)
+    } else if l.soft == 1 {
+        k
+    } else if fmin(u.abs(), v.abs()) < rl(0.05) {
+        0.05 * k
+    } else {
+        1.13 * k
+    }
+}
+
+fn prep_light(l: &Light, camera: bool, soft: u8) -> RLight {
     let kind = l.ty();
     let dir = l.dir.norm_in();
     let (mut t, mut b) = onb(dir);
@@ -1239,6 +1312,7 @@ fn prep_light(l: &Light, camera: bool) -> RLight {
         cos_max: rl(1.0),
         le: V3::zero(),
         camera,
+        soft,
     };
     if kind == L_SUN {
         // radius holds the sun's angular diameter in degrees.
@@ -1278,7 +1352,8 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
     }
     if l.kind == L_AREA {
         let s = l.size;
-        let q = l.pos.add(l.t.mul((rng.f() - 0.5) * s)).add(l.b.mul((rng.f() - 0.5) * l.size2));
+        let (u, v) = (rng.f() - 0.5, rng.f() - 0.5);
+        let q = l.pos.add(l.t.mul(u * s)).add(l.b.mul(v * l.size2));
         let d = q.sub(p);
         let dist2 = d.len2();
         let dist = dist2.sqrt();
@@ -1291,7 +1366,7 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
             return None;
         }
         let pdf = dist2 / (cos_l * s * l.size2);
-        return Some(LightSample { wi, dist: dist * (1.0 - 1e-6) - 1e-6, radiance: l.le.mul(1.0 / pdf), pdf });
+        return Some(LightSample { wi, dist: dist * (1.0 - 1e-6) - 1e-6, radiance: l.le.mul(glare(l, u * 2.0, v * 2.0) / pdf), pdf });
     }
     // Point or spot, optionally with a spherical radius (soft shadows).
     let mut c = l.pos;
@@ -1332,12 +1407,13 @@ fn hit_light(l: &RLight, o: V3, d: V3, tmax: Real, seg_t: Real) -> Option<(Real,
             return None;
         }
         let q = o.add(d.mul(t)).sub(l.pos);
-        if q.dot(l.t).abs() > l.size * 0.5 || q.dot(l.b).abs() > l.size2 * 0.5 {
+        let (u, v) = (q.dot(l.t) / (l.size * 0.5), q.dot(l.b) / (l.size2 * 0.5));
+        if u.abs() > rl(1.0) || v.abs() > rl(1.0) {
             return None;
         }
         let dt = t + seg_t;
         let pdf = dt * dt / (-dn * l.size * l.size2);
-        return Some((t, l.le, pdf));
+        return Some((t, l.le.mul(glare(l, u, v)), pdf));
     }
     if l.kind == L_SUN && l.cos_max < rl(1.0) && tmax >= rl(1e29) {
         if d.dot(l.dir.neg()) > l.cos_max {
@@ -1391,7 +1467,15 @@ fn sky(w: &World, d: V3) -> V3 {
         let t = (-z).powf(rl(0.4));
         w.horizon.lerp(w.bottom, t)
     };
-    c.mul(w.strength).add(glow)
+    let c = c.mul(w.strength).add(glow);
+    if w.room == V3::zero() {
+        return c;
+    }
+    // A room with its window toward `room`: light and cool there, dark and warm on the far side, with
+    // things about that are too far out of focus to tell. Glass, chrome and gloss have them to reflect.
+    let t = 0.5 + 0.5 * d.dot(w.room);
+    let v = noise_v(d.hadamard(vf(2.5, 2.5, 5.0)).add(V3::splat(rl(7.3))));
+    c.hadamard(vf(0.12, 0.09, 0.07).lerp(vf(2.2, 2.15, 2.1), t * t * t)).mul(0.2 + 1.6 * v * v)
 }
 
 
@@ -1414,16 +1498,19 @@ impl<'a> Env<'a> {
             Some(i) => (i.w, i.h, i.px.as_slice()),
             None => (1, 1, &[][..]),
         };
-        let n = w.times(h);
-        let mut e = Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), cdf: vec![rl(0.0); n] };
-        let mut tot = rl(0.0);
+        let n = px.len().min(w.times(h));
+        let mut cdf = room(n);
+        let (mut tot, mut weight) = (rl(0.0), rl(0.0));
         let mut i = 0;
-        while i < px.len().min(n) {
-            tot += fmax((*px.at(i)).lum(), rl(0.0)) * (PI * (rl(i.over(w).f64_in()) + 0.5) / rl(h.f64_in())).sin() + 1e-9;
-            (*e.cdf.at_mut(i)) = tot;
-            i += 1;
+        while i < n {
+            if i.modulo(w) == 0 {
+                weight = (PI * (rl(i.over(w).f64_in()) + 0.5) / rl(h.f64_in())).sin();
+            }
+            tot += fmax((*px.at(i)).lum(), rl(0.0)) * weight + 1e-9;
+            cdf.put(tot);
+            i = i.up();
         }
-        e
+        Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), cdf }
     }
 
     /// Direction of continuous pixel coordinates.
@@ -1441,12 +1528,8 @@ impl<'a> Env<'a> {
     }
 
     #[inline(never)]
-    fn le(&self, world: &World, d: V3) -> V3 {
-        if self.img.is_empty() {
-            return sky(world, d);
-        }
+    fn le(&self, (fx, fy): (Real, Real)) -> V3 {
         // Bilinear, wrapping around in x.
-        let (fx, fy) = self.pix(d);
         let (x0, y0) = ((fx - 0.5).floor(), clamp((fy - 0.5).floor(), rl(0.0), rl(self.h.minus(1).f64_in())));
         let (tx, ty) = (fx - 0.5 - x0, clamp(fy - 0.5 - y0, rl(0.0), rl(1.0)));
         let w = self.w.i64();
@@ -1457,15 +1540,14 @@ impl<'a> Env<'a> {
 
     /// Solid-angle density of `sample` for direction d.
     #[inline(never)]
-    fn pdf(&self, d: V3) -> Real {
-        let (fx, fy) = self.pix(d);
+    fn pdf(&self, d: V3, (fx, fy): (Real, Real)) -> Real {
         let i = fy.to_usize_in().min(self.h.minus(1)).times(self.w).plus(fx.to_usize_in().min(self.w.minus(1)));
         let f = (*self.cdf.at(i)) - if i > 0 { (*self.cdf.at(i - 1)) } else { rl(0.0) };
         f / (*self.cdf.at(self.cdf.len().minus(1))) * (self.cdf.len()).f64_in() / (2.0 * PI * PI * fmax((1.0 - d.z * d.z).sqrt(), rl(1e-6)))
     }
 
     #[inline(never)]
-    fn sample(&self, rng: &mut Rng) -> (V3, Real) {
+    fn sample(&self, rng: &mut Rng) -> V3 {
         let u = rng.f() * (*self.cdf.at(self.cdf.len().minus(1)));
         let (mut lo, mut hi) = (0usize, self.cdf.len().minus(1));
         while lo < hi {
@@ -1476,8 +1558,7 @@ impl<'a> Env<'a> {
                 hi = mid;
             }
         }
-        let d = self.dir(rng.f() + lo.modulo(self.w).f64_in(), rng.f() + lo.over(self.w).f64_in());
-        (d, self.pdf(d))
+        self.dir(rng.f() + lo.modulo(self.w).f64_in(), rng.f() + lo.over(self.w).f64_in())
     }
 
 }
@@ -1495,6 +1576,16 @@ pub struct Image {
 }
 
 #[derive(Drop)]
+pub struct Visibility {
+    pub w: usize,
+    pub h: usize,
+    /// Pixels whose centre ray sees each part of the scene, in scene part order.
+    pub pixels: Vec<usize>,
+    /// `[left, top, right, bottom]` with half-open bounds, or none when nothing is seen.
+    pub bbox: Vec<Option<[usize; 4]>>,
+}
+
+#[derive(Drop)]
 struct Ctx<'a> {
     bvh: &'a Bvh,
     mats: &'a Vec<Material>,
@@ -1504,7 +1595,7 @@ struct Ctx<'a> {
     bounces: usize,
     clamp: Real,
     opaque: &'a Vec<bool>,
-    tex: &'a Vec<(V3, Real)>,
+    tex: &'a Vec<Place>,
     // Emissive triangles: bvh index, radiance, cumulative lum * area.
     emit_tri: Vec<u32>,
     emit_le: Vec<V3>,
@@ -1517,6 +1608,66 @@ struct Ctx<'a> {
     edges: &'a Vec<V3>,
     imgs: &'a Vec<Img>,
     clear: bool, // transparent: camera rays that miss count for alpha only
+}
+
+impl<'a> Ctx<'a> {
+    /// The (u, v) where a ray `fp` metres wide met a surface, with how much of the picture that
+    /// covers, and the directions of u and v on the surface; zeros where it has no UVs.
+    #[inline(never)]
+    fn uv(&self, mat: usize, on: (usize, Real, Real), fp: Real) -> [V3; 3] {
+        let n = self.mats.at(mat).tscale;
+        if n < rl(0.0) {
+            let k = (self.bvh.attrs.at(on.0).edge as usize).times(3).plus((-n).to_usize());
+            let ([a, b, c], t) = (three(self.edges, k), self.bvh.tris.at(on.0));
+            if a.z * b.z * c.z > rl(0.0) {
+                let (p, q) = (b.sub(a), c.sub(a));
+                let d = p.x * q.y - q.x * p.y;
+                let (u, v) = (t.e1.mul(q.y).sub(t.e2.mul(p.y)), t.e2.mul(p.x).sub(t.e1.mul(q.x)));
+                let mut o = a.add(p.mul(on.1)).add(q.mul(on.2));
+                // Where all of a triangle has one colour, `d` is 0.
+                o.z = fmax(fp * d.abs() / fmax(fmin(u.len(), v.len()), rl(1e-30)), rl(1e-9));
+                let d = d.signum();
+                return [o, u.mul(d).norm(), v.mul(d).norm()];
+            }
+        }
+        [V3::zero(); 3]
+    }
+
+    /// The material `mat` at the point p of a surface, whose normal there is n, seen along d. A part that
+    /// bind() bent has it as it was before the bend, so that patterns and pictures stay on it: all
+    /// directions turn with the triangle, there and back.
+    #[inline(never)]
+    fn material(&self, mat: usize, p: V3, n: V3, on: (usize, Real, Real), d: V3, fp: Real, pix: Real) -> (Mat, V3) {
+        let (m, tex, mut uv) = (self.mats.at(mat), self.tex.at(mat), self.uv(mat, on, pix));
+        if m.rest == 0 {
+            return eval_material(m, p, n, tex, d, fp, self.imgs, &uv);
+        }
+        let t = self.bvh.tris.at(on.0);
+        let [a, b, c] = three(self.edges, (self.bvh.attrs.at(on.0).edge as usize).times(3).plus(m.rest as usize));
+        let (e1, e2) = (b.sub(a), c.sub(a));
+        let (from, to) = (frame(t.e1, t.e2), frame(e1, e2));
+        let mut v = [n, d, uv[1], uv[2]];
+        for x in v.iter_mut() {
+            *x = turned(*x, &from, &to);
+        }
+        (uv[1], uv[2]) = (v[2], v[3]);
+        let (mut x, n) = eval_material(m, a.add(e1.mul(on.1)).add(e2.mul(on.2)), v[0], tex, v[1], fp, self.imgs, &uv);
+        x.bt = turned(x.bt, &to, &from);
+        (x, turned(n, &to, &from))
+    }
+}
+
+/// Three directions that turn with the triangle of sides e1 and e2.
+#[inline(never)]
+fn frame(e1: V3, e2: V3) -> [V3; 3] {
+    let (x, z) = (e1.norm(), e1.cross(e2).norm());
+    [x, z.cross(x), z]
+}
+
+/// v, turned as `from` is to `to`.
+#[inline(never)]
+fn turned(v: V3, from: &[V3; 3], to: &[V3; 3]) -> V3 {
+    to[0].mul(v.dot(from[0])).add(to[1].mul(v.dot(from[1]))).add(to[2].mul(v.dot(from[2])))
 }
 
 #[inline(never)]
@@ -1562,7 +1713,7 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
             n = n.sub(d.mul(0.02 - cv)).norm_in();
         }
         best_t = h.t;
-        surf = Some(Surf { p, n, ng: ngf, front, mat: at.mat as usize });
+        surf = Some(Surf { p, n, ng: ngf, front, mat: at.mat as usize, on: (h.tri, h.u, h.v) });
     }
     if let Some((gz, gm)) = c.ground {
         if d.z.abs() > rl(1e-12) {
@@ -1574,7 +1725,7 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
                 let up = d.z < rl(0.0);
                 let nn = if up { vf(0.0, 0.0, 1.0) } else { vf(0.0, 0.0, -1.0) };
                 best_t = t;
-                surf = Some(Surf { p, n: nn, ng: nn, front: up, mat: gm });
+                surf = Some(Surf { p, n: nn, ng: nn, front: up, mat: gm, on: (0, rl(0.0), rl(0.0)) });
             }
         }
     }
@@ -1638,7 +1789,8 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let pdf = (*c.emit_lum.at(lo)) * dist2 / (c.emit_total * cos_l);
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
-    let le = if mt.sk == 0 { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs).0.emit };
+    let plain = mt.ti[0] == 0 && (mt.sk == 0 || (mt.sk != SH_WINDOWS && mt.lit <= rl(0.0)));
+    let le = if plain { le } else { c.material(mi, q, ng, (k, r1 * (1.0 - r2), r1 * r2), ng, rl(0.0), rl(0.0)).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -1753,6 +1905,20 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 break;
             }
         }
+        if let (Some((t, s)), true) = (&hit, wd.sweep.z > rl(0.0)) {
+            if c.ground.is_some_and(|g| g.1 == s.mat) {
+                let p = o.add(d.mul(*t)).sub(wd.sweep);
+                let r = (p.x * p.x + p.y * p.y).sqrt() / wd.sweep.z;
+                let k = smooth_step(rl(0.5), rl(3.25), r);
+                // A soft glow behind the part, which falls off to the horizon.
+                let far = smooth_step(rl(2.5), rl(12.0), r);
+                let glow = if wd.room == V3::zero() { V3::splat(rl(0.55)).lerp(wd.horizon, far) } else { sky(wd, v3(p.x, p.y, rl(0.0)).norm()) };
+                // The part is lit by the lamps: it sees less of the backdrop than the camera does.
+                let k2 = if blur > rl(0.0) { 0.5 * k } else { k };
+                l = l.add(beta.hadamard(glow).mul(k2 * wd.strength));
+                beta = beta.mul(1.0 - k);
+            }
+        }
         // Lights hit by the ray (area lights, sun disks), MIS-weighted.
         for lt in c.lights.iter() {
             if lt.kind != L_AREA && lt.kind != L_SUN {
@@ -1775,15 +1941,25 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             None => {
                 // Only the first segment has bounce 0 (split branches start at 1).
                 miss = miss || bounce == 0;
-                let sk = c.env.le(c.world, d);
-                // With an image, light seen through glass after an opaque vertex was counted by
-                // that vertex's transmissive shadow ray; otherwise MIS against image sampling.
-                if c.env.img.is_empty() {
+                let sk = if c.env.img.is_empty() {
+                    let sk = sky(c.world, d).mul(if c.world.sweep.z > rl(0.0) && blur > rl(0.0) { rl(0.5) } else { rl(1.0) });
                     l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
-                } else if !(prev_pdf == rl(0.0) && after_opaque) {
-                    let w = if prev_pdf > rl(0.0) { power_heuristic(prev_pdf, c.env.pdf(d)) } else { rl(1.0) };
-                    l = acc(l, beta.hadamard(sk).mul(w), bounce >= 2, c.clamp);
-                }
+                    sk
+                } else {
+                    // Light seen through glass after an opaque vertex was counted by that
+                    // vertex's transmissive shadow ray; otherwise MIS against image sampling.
+                    let counted = prev_pdf == rl(0.0) && after_opaque;
+                    if counted && !guide {
+                        break;
+                    }
+                    let at = c.env.pix(d);
+                    let sk = c.env.le(at);
+                    if !counted {
+                        let w = if prev_pdf > rl(0.0) { power_heuristic(prev_pdf, c.env.pdf(d, at)) } else { rl(1.0) };
+                        l = acc(l, beta.hadamard(sk).mul(w), bounce >= 2, c.clamp);
+                    }
+                    sk
+                };
                 if guide {
                     albedo = tint.hadamard(sk);
                     normal = d.neg();
@@ -1794,19 +1970,11 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         };
         travel += th;
         let raw = &(*c.mats.at(s.mat));
-        let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs);
-        if blur > rl(0.0) && m.transmission <= rl(0.0) {
-            // Path regularisation (like Cycles' Filter Glossy): glossy
-            // lobes seen after a diffuse bounce are blurred, which removes
-            // most diffuse-glossy-light fireflies.
-            m.rough = fmax(m.rough, blur);
-            m.cc_a = fmax(m.cc_a, blur * blur);
-        }
-        let n = if n.dot(s.ng) < rl(0.0) { s.n } else { n };
         let eps = 1e-5 * (1.0 + s.p.len());
         // Alpha cutout / blend: passing straight through is not a bounce and
         // leaves emission and denoiser guides for the surface behind it.
-        if m.alpha < rl(1.0) && (m.alpha <= rl(0.0) || rng.f() >= m.alpha) {
+        let alpha = clamp(raw.alpha, rl(0.0), rl(1.0));
+        if alpha < rl(1.0) && (alpha <= rl(0.0) || rng.f() >= alpha) {
             if passes >= 64 {
                 break;
             }
@@ -1815,6 +1983,15 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             o = s.p.add(d.mul(eps));
             continue;
         }
+        let (mut m, n) = c.material(s.mat, s.p, s.n, s.on, d, travel * c.pix * (1.0 + 300.0 * blur), travel * c.pix);
+        if blur > rl(0.0) && m.transmission <= rl(0.0) {
+            // Path regularisation (like Cycles' Filter Glossy): glossy
+            // lobes seen after a diffuse bounce are blurred, which removes
+            // most diffuse-glossy-light fireflies.
+            m.rough = fmax(m.rough, blur);
+            m.cc_a = fmax(m.cc_a, blur * blur);
+        }
+        let n = if n.dot(s.ng) < rl(0.0) { s.n } else { n };
         if raw.fx.z > rl(0.0) && bounce < 2 {
             // Dirt settles where the surface is hemmed in: one short occlusion ray (half the
             // part's half-height, 5 mm to 20 cm) darkens and dulls crevices and corners.
@@ -1931,11 +2108,11 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             continue;
         }
         if guide {
-            tint = tint.hadamard(V3::splat(rl(0.04)).lerp(m.base, m.metallic));
+            tint = tint.hadamard(V3::splat(m.f0).lerp(m.base, m.metallic));
         }
         let (mut m, mut n, mut wo, mut sp, mut sng) = (m, n, wo, s.p, s.ng);
-        if raw.sss > rl(0.0) && s.front {
-            // Subsurface: half the time the light goes in and walks (weight 2 x the diffuse
+        if raw.sss > rl(0.0) && s.front && raw.sss_radius.max_comp() > travel * c.pix * 4.0 {
+            // Subsurface, where a pixel is fine enough to show it: half the time the light goes in and walks (weight 2 x the diffuse
             // share), else the surface keeps only its gloss and the non-subsurface diffuse.
             let sw = clamp(raw.sss, rl(0.0), rl(1.0)) * (1.0 - m.metallic);
             if rng.f() < 0.5 * sw {
@@ -1944,7 +2121,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                     Some((p, g, ns, w)) => {
                         beta = beta.hadamard(w).mul(rl(2.0));
                         (sp, sng, n, wo) = (p, g, ns, ns);
-                        m = Mat { base: V3::splat(rl(1.0)), metallic: rl(0.0), rough: rl(1.0), transmission: rl(0.0), ior: m.ior, clearcoat: rl(0.0), sheen: rl(0.0), emit: V3::zero(), alpha: rl(1.0), cc_a: m.cc_a, edge: V3::zero(), asp: rl(1.0), bt: V3::zero(), lam: true };
+                        m.lam = true;
                     }
                     None => break,
                 }
@@ -1962,26 +2139,30 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 if ls.wi.dot(sng) <= rl(0.0) {
                     continue;
                 }
-                let f = eval_opaque(&m, n, wo, ls.wi);
+                let (f, of) = eval_opaque(&m, n, wo, ls.wi);
                 if f.max_comp() <= rl(0.0) {
                     continue;
                 }
                 let tr = shadow(c, po, ls.wi, ls.dist, st);
                 if tr.max_comp() > rl(0.0) {
-                    let w = if ls.pdf > rl(0.0) { power_heuristic(ls.pdf, pdf_opaque(&m, n, wo, ls.wi, lp)) } else { rl(1.0) };
+                    let w = if ls.pdf > rl(0.0) { power_heuristic(ls.pdf, pdf_opaque(&m, n, wo, ls.wi, lp, of)) } else { rl(1.0) };
                     l = acc(l, beta.hadamard(f).hadamard(ls.radiance).hadamard(tr).mul(w), bounce >= 1, c.clamp);
                 }
             }
         }
         // One sample of the environment image.
         if !c.env.img.is_empty() {
-            let (wi, epdf) = c.env.sample(rng);
-            if epdf > rl(0.0) && wi.dot(sng) > rl(0.0) {
-                let f = eval_opaque(&m, n, wo, wi);
-                let tr = shadow(c, po, wi, rl(1e30), st);
-                if f.max_comp() > rl(0.0) && tr.max_comp() > rl(0.0) {
-                    let w = power_heuristic(epdf, pdf_opaque(&m, n, wo, wi, lp));
-                    l = acc(l, beta.hadamard(f).hadamard(c.env.le(c.world, wi)).hadamard(tr).mul(w / epdf), bounce >= 1, c.clamp);
+            let wi = c.env.sample(rng);
+            if wi.dot(sng) > rl(0.0) {
+                let (f, of) = eval_opaque(&m, n, wo, wi);
+                if f.max_comp() > rl(0.0) {
+                    let at = c.env.pix(wi);
+                    let epdf = c.env.pdf(wi, at);
+                    let tr = if epdf > rl(0.0) { shadow(c, po, wi, rl(1e30), st) } else { V3::zero() };
+                    if tr.max_comp() > rl(0.0) {
+                        let w = power_heuristic(epdf, pdf_opaque(&m, n, wo, wi, lp, of));
+                        l = acc(l, beta.hadamard(f).hadamard(c.env.le(at)).hadamard(tr).mul(w / epdf), bounce >= 1, c.clamp);
+                    }
                 }
             }
         }
@@ -1989,11 +2170,11 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         if c.emit_total > rl(0.0) {
             if let Some((wi, dist, le, lpdf)) = sample_emitter(c, sp, rng) {
                 if wi.dot(sng) > rl(0.0) {
-                    let f = eval_opaque(&m, n, wo, wi);
+                    let (f, of) = eval_opaque(&m, n, wo, wi);
                     if f.max_comp() > rl(0.0) {
                         let tr = shadow(c, po, wi, dist, st);
                         if tr.max_comp() > rl(0.0) {
-                            let w = power_heuristic(lpdf, pdf_opaque(&m, n, wo, wi, lp));
+                            let w = power_heuristic(lpdf, pdf_opaque(&m, n, wo, wi, lp, of));
                             l = acc(l, beta.hadamard(f).hadamard(le).hadamard(tr).mul(w / lpdf), bounce >= 1, c.clamp);
                         }
                     }
@@ -2021,11 +2202,11 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         if wi.dot(sng) <= rl(0.0) {
             break;
         }
-        let pdf = pdf_opaque(&m, n, wo, wi, lp);
+        let (f, of) = eval_opaque(&m, n, wo, wi);
+        let pdf = pdf_opaque(&m, n, wo, wi, lp, of);
         if pdf <= rl(1e-12) {
             break;
         }
-        let f = eval_opaque(&m, n, wo, wi);
         beta = beta.hadamard(f.mul(1.0 / pdf));
         prev_pdf = pdf;
         after_opaque = true;
@@ -2078,8 +2259,30 @@ pub struct Cam {
     ortho_h: Real,
 }
 
+impl Cam {
+    /// The ray through (px, py), each -1 to 1 across the frame, from the middle of the lens.
+    #[inline(never)]
+    fn ray(&self, px: Real, py: Real, aspect: Real) -> (V3, V3) {
+        let across = |k: Real| self.right.mul(px * k * aspect);
+        if self.ortho {
+            return (self.pos.add(across(self.ortho_h)).add(self.up.mul(py * self.ortho_h)), self.fwd);
+        }
+        (self.pos, self.fwd.add(across(self.tan_half)).add(self.up.mul(py * self.tan_half)).norm_in())
+    }
+}
+
+/// How far the corners of `tris` go from `c` along `n`.
 #[inline(never)]
-fn frame_camera(sc: &Scene, lo: V3, hi: V3, aspect: Real) -> Cam {
+fn reach(tris: &Vec<Tri>, c: V3, n: V3) -> Real {
+    let mut out = rl(-1e300);
+    for t in tris {
+        out = fmax(out, t.p0.sub(c).dot(n) + fmax(fmax(t.e1.dot(n), t.e2.dot(n)), rl(0.0)));
+    }
+    out
+}
+
+#[inline(never)]
+fn frame_camera(sc: &Scene, tris: &Vec<Tri>, lo: V3, hi: V3, aspect: Real) -> Cam {
     let c = &sc.camera;
     let center = lo.add(hi).mul(rl(0.5));
     let radius = fmax(hi.sub(lo).len() * 0.5, rl(1e-3));
@@ -2108,6 +2311,21 @@ fn frame_camera(sc: &Scene, lo: V3, hi: V3, aspect: Real) -> Cam {
     let right = right.norm_in();
     let up = right.cross(fwd).norm_in();
     let focus = if c.focus > rl(0.0) { c.focus } else { target.sub(pos).len() };
+    let mut pos = pos;
+    let mut ortho_h = radius * 1.1;
+    if !c.set && !tris.is_empty() && sc.render.frames <= rl(1.0) && sc.render.shutter <= rl(0.0) {
+        // Close in until the parts fill most of the frame, in the middle of it. In a film, where
+        // they move, the camera keeps the distance above, which holds the ball round them.
+        let ty = deg(c.fov * 0.5).tan() * 0.8;
+        let tx = ty * aspect;
+        // How far out the sides of the view must be to hold every corner: right, left, top, bottom.
+        let z = if c.ortho { V3::zero() } else { fwd };
+        let (r, l) = (reach(tris, center, right.sub(z.mul(tx))), reach(tris, center, right.neg().sub(z.mul(tx))));
+        let (t, b) = (reach(tris, center, up.sub(z.mul(ty))), reach(tris, center, up.neg().sub(z.mul(ty))));
+        ortho_h = fmax((r + l) / aspect, t + b) / 1.6;
+        let dist = if c.ortho { target.sub(pos).len() } else { fmax(fmax((r + l) / tx, (t + b) / ty) * 0.5, radius * 0.01) };
+        pos = center.add(right.mul((r - l) * 0.5)).add(up.mul((t - b) * 0.5)).sub(fwd.mul(dist));
+    }
     Cam {
         pos,
         fwd,
@@ -2117,7 +2335,37 @@ fn frame_camera(sc: &Scene, lo: V3, hi: V3, aspect: Real) -> Cam {
         aperture: c.aperture,
         focus,
         ortho: c.ortho,
-        ortho_h: radius * 1.1,
+        ortho_h,
+    }
+}
+
+/// Sets the lens of a camera whose script says nothing of it to one of f/2.8, for a scene in units of
+/// `unit` metres: small things have a blurred background, a street does not. It is in focus where
+/// the picture shows the part nearest to what the camera looks at.
+#[inline(never)]
+fn photograph(cam: &mut Cam, sc: &Scene, bvh: &Bvh, aspect: Real, unit: Real) {
+    let c = &sc.camera;
+    if c.focus <= rl(0.0) && sc.render.frames <= rl(1.0) {
+        let aim = cam.pos.add(cam.fwd.mul(cam.focus));
+        let mut near = rl(1e300);
+        let mut st: Stack = [(0, 0, rl(0.0)); 64];
+        let mut dummy = V3::zero();
+        for i in 0..289 {
+            let (o, d) = cam.ray((i.modulo(17).f64_in() * rl(1.0) - 8.0) / 14.0, (i.over(17).f64_in() * rl(1.0) - 8.0) / 14.0, aspect);
+            if let Some(h) = bvh.traverse(o, d, rl(1e30), None, &mut dummy, &mut st) {
+                let p = o.add(d.mul(h.t));
+                let far = p.sub(aim).len();
+                if far < near {
+                    near = far;
+                    cam.focus = p.sub(cam.pos).dot(cam.fwd);
+                }
+            }
+        }
+    }
+    if c.aperture == rl(0.0) {
+        // Of a sensor 24 mm high; what is far away blurs over 0.3 to 4.5% of the picture's height.
+        let k = 2.0 * cam.focus * cam.tan_half;
+        cam.aperture = clamp(rl(0.0043) / (cam.tan_half * unit), k * 0.003, k * 0.045);
     }
 }
 
@@ -2149,7 +2397,15 @@ fn agx(c: V3) -> V3 {
     v3(fmax(o.x, rl(0.0)).powf(rl(2.2)), fmax(o.y, rl(0.0)).powf(rl(2.2)), fmax(o.z, rl(0.0)).powf(rl(2.2)))
 }
 
-fn srgb(x: Real) -> Real {
+/// AgX with the contrast of a print about mid grey, for the photographic look: `tone` mixes it with the
+/// ACES curve, so that highlights roll off softly and colours stay.
+#[inline(never)]
+fn film(c: V3) -> V3 {
+    let f = |x: Real| 0.18 * (fmax(x, rl(0.0)) * 6.0).powf(rl(1.3));
+    agx(v3(f(c.x), f(c.y), f(c.z)))
+}
+
+pub fn srgb(x: Real) -> Real {
     if x <= rl(0.0031308) {
         12.92 * x
     } else {
@@ -2157,33 +2413,289 @@ fn srgb(x: Real) -> Real {
     }
 }
 
-/// Default three-point studio rig, scaled to the scene.
-fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
+/// All rows of a picture, spread over the threads.
+#[inline(never)]
+fn trace_rows(ctx: &Ctx, cam: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, threads: usize) -> Rows {
+    let row = |y: usize| vec![render_row(ctx, cam, seed, w, h, spp, aspect, y)];
+    par_rows(h, 1, threads, &row)
+}
+
+/// The light of the picture, the mean luminance of a small quick render of it (a white wall in the
+/// open is about 1). It is the same whatever size and samples are asked for.
+#[inline(never)]
+fn meter(ctx: &Ctx, cam: &Cam, seed: u64, aspect: Real, threads: usize) -> Real {
+    let h = 30;
+    let w = (rl(30.0) * aspect).to_usize_in().clamp(8, 80);
+    let (mut sum, mut n) = (rl(0.0), rl(1e-9));
+    let rows = trace_rows(ctx, cam, seed, w, h, 4, aspect, threads);
+    let mut i = 0;
+    while i < w.times(h) {
+        let v = pixel(rows.at(i / w), i % w, w).lum();
+        // Transparent: only where there is something.
+        if !ctx.clear || v > rl(0.0) {
+            sum += fmin(v, rl(4.0));
+            n += 1.0;
+        }
+        i = i.plus(1);
+    }
+    discard(rows);
+    sum / n
+}
+
+/// Default three-point studio rig, scaled to the scene. For a photo the lights stand by the camera,
+/// which looks along `view`: a low warm window on its left and a little cool light from behind.
+fn studio_rig(lo: V3, hi: V3, view: Option<V3>) -> Vec<Light> {
     let c = lo.add(hi).mul(rl(0.5));
     let r = fmax(hi.sub(lo).len() * 0.5, rl(0.1));
-    let mk = |kind: &str, pos: V3, power: Real, size: Real, color: V3| Light {
-        kind: st(kind),
-        pos,
-        dir: c.sub(pos).norm_in(),
-        color,
-        power,
-        radius: rl(0.0),
-        angle: rl(60.0),
-        blend: rl(0.2),
-        size,
-        size2: rl(0.0),
+    let y = view.unwrap_or(vf(0.0, 1.0, 0.0));
+    let mk = |at: V3, power: Real, size: Real, color: V3| {
+        let pos = c.add(v3(y.y * at.x + y.x * at.y, y.y * at.y - y.x * at.x, at.z).mul(r));
+        Light {
+            kind: st("area"),
+            pos,
+            dir: c.sub(pos).norm_in(),
+            color,
+            power: power * r * r,
+            radius: rl(0.0),
+            angle: rl(60.0),
+            blend: rl(0.2),
+            size: size * r,
+            size2: rl(0.0),
+        }
     };
-    let s = r * r;
+    if view.is_some() {
+        return vec![
+            mk(vf(-2.3, 0.3, 1.6), rl(110.0), rl(1.7), vf(1.0, 0.88, 0.74)),
+            mk(vf(1.8, 2.6, 1.6), rl(14.0), rl(1.4), vf(0.8, 0.9, 1.0)),
+        ];
+    }
     vec![
-        mk("area", c.add(vf(-2.2, -2.6, 2.8).mul(r)), 100.0 * s, r * 1.6, vf(1.0, 0.96, 0.9)),
-        mk("area", c.add(vf(3.0, -1.6, 1.2).mul(r)), 25.0 * s, r * 2.0, vf(0.85, 0.9, 1.0)),
-        mk("area", c.add(vf(0.6, 3.0, 2.4).mul(r)), 60.0 * s, r * 1.2, vf(1.0, 1.0, 1.0)),
+        mk(vf(-2.6, -2.0, 2.6), rl(120.0), rl(2.0), vf(1.0, 0.97, 0.92)),
+        mk(vf(3.0, -1.6, 1.2), rl(3.0), rl(2.0), vf(0.88, 0.93, 1.0)),
+        mk(vf(0.6, 3.0, 2.4), rl(40.0), rl(1.6), vf(1.0, 1.0, 1.0)),
     ]
 }
 
+/// Adds the triangles of a part, material `mi`, to the scene and its box. `eb` is the
+/// rounded-edge record of the first, u32::MAX for none.
+#[inline(never)]
+fn add_tris(sh: &Shaded, mi: u32, eb: u32, tris: &mut Vec<Tri>, attrs: &mut Vec<TriAttr>, lo: &mut V3, hi: &mut V3) {
+    let mut k = 0;
+    while k.plus(2) < sh.idx.len() {
+        let (a, b, cc) = (k, k.plus(1), k.plus(2));
+        let (p0, p1, p2) = ((*sh.pos.at(a)), (*sh.pos.at(b)), (*sh.pos.at(cc)));
+        *lo = lo.min(p0).min(p1).min(p2);
+        *hi = hi.max(p0).max(p1).max(p2);
+        tris.put(Tri { p0, e1: p1.sub(p0), e2: p2.sub(p0) });
+        attrs.put(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32_in()) } });
+        k = k.plus(3);
+    }
+}
+
+/// The corner after corner `i` of a soup of triangles.
+fn next(i: usize) -> usize {
+    if i.modulo(3) == 2 { i.minus(2) } else { i.plus(1) }
+}
+
+/// Gives each separate piece of a part, whose triangles are `ts`, `tris` from `first` on and `attrs`
+/// from `from` on, a copy of its material `mt`, so that patterns can follow the piece and pieces can
+/// differ. `like` takes what is the same for pieces that look alike, 0 for those too simple to tell.
+#[inline(never)]
+fn pieces(m: &Mesh, vs: &Vec<V3>, ts: &Vec<u32>, tris: &Vec<Tri>, first: usize, attrs: &mut Vec<TriAttr>, from: usize, mt: &Material, at: Place, unit: Real, mats: &mut Vec<Material>, tex: &mut Vec<Place>, like: &mut Vec<u64>) {
+    let base = mats.len();
+    let n = ts.iter().fold(0, |n, i| n.max(*i)) as usize + 1;
+    let mut root = shells_of(ts, n);
+    // The material of the piece with each root; many pieces share the last one.
+    let mut slot = filled(n, 0usize);
+    let mut i = 0;
+    while i.times(3) < ts.len() {
+        let s = slot.at_mut(find(&mut root, *ts.at(i.times(3)) as usize));
+        if *s == 0 {
+            if mats.len() < base.plus(4096) {
+                mats.put(mt.clone());
+                like.put(0);
+                tex.put((V3::splat(rl(1e300)), at.1, V3::zero(), V3::splat(rl(-1e300))));
+            }
+            *s = mats.len();
+        }
+        let k = s.minus(1);
+        attrs.at_mut(from.plus(i)).mat = k.u32();
+        let n = like.at_mut(k);
+        *n = n.wrapping_add(1);
+        // For now the corners of the box, and the longest edge.
+        let (p, b) = (tex.at_mut(k), tri_bounds(tris.at(first.plus(i))));
+        (p.0, p.3) = (p.0.min(b.0), p.3.max(b.1));
+        i = i.plus(1);
+    }
+    let grain = mt.sk == SH_WOOD || mt.sk == SH_MARBLE || mt.fin == FN_CLOTH;
+    if grain {
+        for f in &m.faces {
+            let Some(mut a) = f.last().copied().filter(|a| (*a as usize) < n) else { continue };
+            let s = *slot.at(find(&mut root, a as usize));
+            if s == 0 {
+                continue;
+            }
+            let p = tex.at_mut(s.minus(1));
+            for b in f {
+                let e = vs.at(*b as usize).sub(*vs.at(a as usize));
+                if e.len2() > p.2.len2() * 1.001 {
+                    p.2 = e;
+                }
+                a = *b;
+            }
+        }
+    }
+    for k in base..mats.len() {
+        let (p, m, n) = (tex.at_mut(k), mats.at_mut(k), like.at_mut(k));
+        let (d, x) = (p.3.sub(p.0), p.2.norm());
+        m.fit(d.len(), unit);
+        // Alike are pieces of one colour and with the same number of triangles.
+        *n = if *n < 8 { 0 } else { (*n << 32) ^ (mt.color.dot(vf(1e6, 1e8, 1e9)).to_usize() as u64) };
+        p.0 = p.0.add(p.3).mul(rl(0.5));
+        (p.2, p.3) = (x, at.3);
+        if !grain {
+            (p.0, p.2) = (at.0, at.2);
+            continue;
+        }
+        // The thinnest way across the grain, and how wide the piece is the other way.
+        let (mut thin, mut wide) = (rl(1e300), rl(0.0));
+        for (a, w, c) in [(AXES[0], d.x, x.x), (AXES[1], d.y, x.y), (AXES[2], d.z, x.z)] {
+            if c.abs() < rl(0.7) {
+                wide = fmax(wide, w);
+                if w < thin * 0.999 {
+                    (p.3, thin) = (a, w);
+                }
+            }
+        }
+        // No tree gives a table top in one piece: wide ones are glued up from boards.
+        if m.sk == SH_WOOD && m.snow == rl(0.0) && mt.shader_scale < rl(0.0) && wide * unit > rl(0.3) {
+            m.snow = rl(-0.11) / unit;
+        }
+    }
+}
+
+/// No two things that were made alike look quite the same: three or more of one key in `like` get
+/// a slightly different colour and gloss each.
+#[inline(never)]
+fn differ(mats: &mut Vec<Material>, like: &Vec<u64>) {
+    let ord = sort_order(like);
+    let mut i = 0;
+    while i < ord.len() {
+        let key = *like.at(*ord.at(i));
+        let from = i;
+        while i < ord.len() && *like.at(*ord.at(i)) == key {
+            i = i.plus(1);
+        }
+        for k in from..if key > 0 && i.minus(from) > 2 { i } else { from } {
+            let k = *ord.at(k);
+            let m = mats.at_mut(k);
+            let v = if m.vary >= rl(0.0) {
+                m.vary
+            } else if m.transmission > rl(0.0) || m.emissive.max_comp() > rl(0.0) || m.sk == SH_CHECKER {
+                rl(0.0)
+            } else {
+                rl(0.6) * (1.0 - 0.8 * clamp(m.metallic, rl(0.0), rl(1.0)))
+            };
+            let h = |j: i64| hash(k.i64(), j, 17) - 0.5;
+            let warm = 1.0 + v * h(2) * 0.3;
+            let c = v3(warm, rl(1.0), 2.0 - warm).mul(1.0 + v * h(1));
+            m.color = m.color.hadamard(c).min(V3::splat(fmax(m.color.max_comp(), rl(0.97))));
+            m.color2 = m.color2.hadamard(c);
+            m.roughness = clamp(m.roughness * (1.0 + v * h(3)), rl(0.0), rl(1.0));
+        }
+    }
+}
+
+/// Adds the row `o` of the moments before to the row `r`, and scales the sum by `k`.
+#[inline(never)]
+fn blend(r: &mut Vec<f32>, o: &Vec<f32>, w: usize, k: Real) {
+    for (i, (p, q)) in r.iter_mut().zip(o.iter()).enumerate() {
+        // The variance of a mean falls once more.
+        let k = if i.over(w).modulo(4) == 3 { k * k } else { k };
+        *p = ((rl(f64::from(*p)) + f64::from(*q)) * k).to_f32();
+    }
+}
+
+/// The vertices of `m` as they were before bind() bent it and, for a look that `turns` with it, before rot() turned it,
+/// none if neither did.
+#[inline(never)]
+fn at_rest(m: &Mesh, sh: &crate::export::Shaded, turns: bool) -> Vec<V3> {
+    let ax = if turns { m.mat.axes() } else { AXES };
+    let bind = m.mat.bind().filter(|b| b.mark == crate::rig::mark(&m.verts, 0));
+    let mut x = Vec::new();
+    if bind.is_none() && ax == AXES {
+        return x;
+    }
+    // After the vertices come the corners of the triangles: some are middles of faces, which the
+    // part has no vertex for.
+    let n = m.verts.len();
+    let mut i = 0;
+    while i < n.plus(sh.idx.len()) {
+        let mut k = i;
+        let mut p = V3::zero();
+        if i < n {
+            p = bind.map_or(*m.verts.at(i), |b| b.rest.at(i).p);
+        } else {
+            k = *sh.idx.at(i.minus(n)) as usize;
+            p = *sh.pos.at(i.minus(n));
+        }
+        if k >= n || i < n {
+            while x.len() <= k {
+                x.put(V3::zero());
+            }
+            *x.at_mut(k) = v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2]));
+        }
+        i = i.up();
+    }
+    x
+}
+
+/// Adds the corners that the triangles `idx` had at `vs`, before bind() bent the part, to `edges`, after
+/// its other records, which start at `eb` (u32::MAX: none yet), and to `flat`.
+#[inline(never)]
+fn rest_records(mt: &mut Material, idx: &Vec<u32>, vs: &Vec<V3>, eb: u32, edges: &mut Vec<V3>, flat: &mut Vec<Tri>) -> u32 {
+    let mut at = eb;
+    if eb == u32::MAX {
+        at = (edges.len() / 3).u32();
+        for _ in idx {
+            edges.put(V3::zero());
+        }
+    }
+    mt.rest = edges.len().minus((at as usize).times(3)).u32();
+    let mut i = 0;
+    while i < idx.len() {
+        let [a, b, c] = [i, i.plus(1), i.plus(2)].map(|k| *vs.at(*idx.at(k) as usize));
+        for p in [a, b, c] {
+            edges.put(p);
+        }
+        flat.put(Tri { p0: a, e1: b.sub(a), e2: c.sub(a) });
+        i = i.plus(3);
+    }
+    at
+}
+
+/// Adds the UVs `uv` of a part with pictures to `edges`, after the records of its rounded edges, which
+/// start at `eb`, or after as many empty ones. Gives where those are. `tscale` says how many.
+#[inline(never)]
+
+fn uv_records(mt: &mut Material, uv: &Vec<V3>, eb: u32, edges: &mut Vec<V3>) -> u32 {
+    if mt.ti == [0; 5] || uv.is_empty() {
+        return eb;
+    }
+    mt.tscale = rl(-uv.len().f64());
+    let at = (edges.len() / 3).u32();
+    for i in if eb == u32::MAX { 0 } else { uv.len() }..uv.len().times(2) {
+        edges.put(uv.get(i.wrapping_sub(uv.len())).copied().unwrap_or(V3::zero()));
+    }
+    if eb == u32::MAX { at } else { eb }
+}
+
 /// `clock` gives the time in milliseconds, for the timings in `Image::stats`. Rendering does no IO of
-/// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock.
-pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&Mesh>, clock: C) -> Image {
+/// its own: the caller chooses the thread count (`sc.render.threads`) and owns the clock. `sum` holds the
+/// rows of the moments of a frame before this one; the image is empty until the `last`.
+/// `held` is what the pictures of a film share, filled in by the first.
+#[inline(never)]
+pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Unconditional), sum: &mut Rows, moment: usize, last: bool, held: &mut Held) -> Image {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
@@ -2197,41 +2709,52 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             }
         }
     }
-    let mut tris: Vec<Tri> = Vec::with_capacity(est);
-    let mut attrs: Vec<TriAttr> = Vec::with_capacity(est);
-    let mut tex: Vec<(V3, Real)> = Vec::new();
+    let mut tris: Vec<Tri> = room(est);
+    let mut attrs: Vec<TriAttr> = room(est);
+    let mut tex: Vec<Place> = Vec::new();
     let mut mats: Vec<Material> = Vec::new();
+    let mut alike: Vec<u64> = Vec::new();
     let mut lo = V3::splat(rl(1e300));
     let mut hi = V3::splat(rl(-1e300));
     // Per triangle edge of parts with rounded edges: the neighbour's face normal across a hard edge.
     let mut edges: Vec<V3> = Vec::new();
+    let unit = unit_mm(&sc.units) * 0.001;
     for m in parts {
         let sh = shade(m);
-        let mi = mats.len().u32_in();
         let mut mt = (*m.mat).clone();
-        if mt.fx.x <= rl(0.0) {
+        if rs.photo && mt.fin == 0 {
+            mt.fin = mt.finish_kind();
+        }
+        // A part that bind() bent or rot() turned is looked up as it was before.
+        let unbent = at_rest(*m, &sh, mt.turns());
+        let bent = !unbent.is_empty();
+        let vs = if bent { &unbent } else { &m.verts };
+        let (plo, phi) = extent(vs);
+        let mi = mats.len().u32_in();
+        if mt.fx.x == rl(0.0) {
             mt.fx.x = rs.round;
+            // No edge is a knife's: each catches a little light, over 1 mm on a cup and 8 mm on a table.
+            if mt.fx.x == rl(0.0) && m.smooth >= rl(0.0) && mt.transmission <= rl(0.0) && sh.idx.len() < 150000 {
+                let s = phi.sub(plo).len();
+                mt.fx.x = fmin(s * 0.008, rl(0.005) / unit + s * 0.002);
+            }
         }
         let mut eb = u32::MAX;
         if mt.fx.x > rl(0.0) {
-            let (_, ts) = m.tri_mesh();
-            let nt = ts.len();
+            let nt = sh.idx.len() / 3;
             let fnr = |t: usize| (*sh.pos.at(t.times(3).plus(1))).sub((*sh.pos.at(t.times(3)))).cross((*sh.pos.at(t.times(3).plus(2))).sub((*sh.pos.at(t.times(3))))).norm_in();
-            if nt.times(3) == sh.idx.len() {
+            {
                 eb = (edges.len() / 3).u32_in();
-                let mut keys: Vec<u64> = Vec::with_capacity(nt.times(3));
-                for t in &ts {
-                    let mut k = 0;
-                    while k < 3 {
-                        let (a, b) = (t[(k + 1) % 3], t[(k + 2) % 3]);
-                        keys.push(pkey(a.min(b), a.max(b)));
-                        k += 1;
-                    }
+                let mut keys: Vec<u64> = room(nt.times(3));
+                // The side across from each corner.
+                for i in 0..sh.idx.len() {
+                    let (a, b) = (*sh.idx.at(next(i)), *sh.idx.at(next(next(i))));
+                    keys.put(pkey(a.min(b), a.max(b)));
                 }
                 let ord = sort_order(&keys);
                 let base = edges.len();
                 edges.resize(base.plus(nt.times(3)), V3::zero());
-                let cs = deg(fmax(m.smooth, rl(1.0))).cos();
+                let cs = deg(fmax(m.crease(), rl(1.0))).cos();
                 let mut j = 0;
                 while j.plus(1) < ord.len() {
                     let (e1, e2) = ((*ord.at(j)), (*ord.at(j.plus(1))));
@@ -2246,51 +2769,79 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
                 }
             }
         }
-        mats.push(mt);
-        let (plo, phi) = m.bbox();
-        tex.push((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
-        let mut k = 0;
-        while k.plus(2) < sh.idx.len() {
-            let a = (*sh.idx.at(k)) as usize;
-            let b = (*sh.idx.at(k.plus(1))) as usize;
-            let cc = (*sh.idx.at(k.plus(2))) as usize;
-            let p0 = (*sh.pos.at(a));
-            lo = lo.min(p0).min((*sh.pos.at(b))).min((*sh.pos.at(cc)));
-            hi = hi.max(p0).max((*sh.pos.at(b))).max((*sh.pos.at(cc)));
-            tris.push(Tri { p0, e1: (*sh.pos.at(b)).sub(p0), e2: (*sh.pos.at(cc)).sub(p0) });
-            attrs.push(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32_in()) } });
-            k = k.plus(3);
+        eb = uv_records(&mut mt, &sh.uv, eb, &mut edges);
+        let mut flat: Vec<Tri> = Vec::new();
+        if bent {
+            eb = rest_records(&mut mt, &sh.idx, vs, eb, &mut edges, &mut flat);
         }
+        let from = tris.len();
+        add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
+        let at = (plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5, AXES[0], AXES[2]);
+        pieces(m, vs, &sh.idx, if bent { &flat } else { &tris }, if bent { 0 } else { from }, &mut attrs, from, &mt, at, unit, &mut mats, &mut tex, &mut alike);
     }
+    differ(&mut mats, &alike);
     if tris.is_empty() {
         lo = V3::splat(rl(-1.0));
         hi = V3::splat(rl(1.0));
     }
+    if held.hi.x < held.lo.x {
+        (held.lo, held.hi) = (lo, hi);
+    }
+    (lo, hi) = (held.lo, held.hi);
     let ntris = tris.len();
     let bvh = Bvh::build(tris, attrs);
     let t_bvh = clock() - t_start;
     let ground = if rs.ground && !rs.transparent {
-        mats.push(rs.ground_mat.clone());
-        tex.push((V3::zero(), rl(1.0)));
+        mats.put(rs.ground_mat.clone());
+        if let Some(m) = mats.last_mut() {
+            m.fit(rl(1.0) / unit, unit);
+        }
+        tex.put((V3::zero(), rl(1.0), AXES[0], AXES[2]));
         Some((lo.z, mats.len() - 1))
     } else {
         None
     };
+    let mut cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
+    if rs.photo {
+        photograph(&mut cam, sc, &bvh, rl(w.f64_in()) / h.f64_in(), unit);
+    }
     // Auto studio rig when nothing lights the scene, or on request.
     let mut world = sc.world.clone();
-    let rig = if rs.studio || (sc.lights.is_empty() && sc.world.sun_strength <= rl(0.0) && sc.world.sky) {
-        if world.sky {
-            // The default sky becomes a dim studio environment so the rig
-            // shapes the part instead of flat sky fill.
-            world.strength *= 0.3;
+    // Lamps of the script's own stand in the studio too, brighter all round. A sun has the sky.
+    let own = !sc.lights.is_empty();
+    let sun = sc.world.sun_strength > rl(0.0) || sc.lights.iter().any(|l| l.ty() == L_SUN);
+    let studio = rs.studio || world.sky && !sun;
+    if studio && world.sky {
+        // The default sky becomes a dim grey studio, lighter low down, so the rig shapes the
+        // part instead of flat sky fill.
+        world.top = V3::splat(rl(if own { 0.25 } else { 0.03 }));
+        world.horizon = V3::splat(rl(if own { 0.55 } else { 0.38 }));
+        world.bottom = world.horizon;
+        let g = &rs.ground_mat;
+        if g.sk == 0 && g.color.x == rl(0.6) && g.ti == [0; 5] {
+            world.sweep = lo.add(hi).mul(rl(0.5));
+            world.sweep.z = hi.sub(lo).len() * 0.5;
+            // White things stand out from the floor.
+            if let (Some((_, g)), true) = (ground, rs.studio || !own) {
+                mats.at_mut(g).color = if rs.photo { vf(0.27, 0.24, 0.21) } else { V3::splat(rl(0.42)) };
+            }
         }
-        studio_rig(lo, hi)
-    } else {
-        Vec::new()
-    };
-    let mut rlights: Vec<RLight> = Vec::with_capacity(sc.lights.len() + rig.len() + 1);
-    for lt in sc.lights.iter().chain(rig.iter()) {
-        rlights.push(prep_light(lt, false));
+    }
+    if held.view == V3::zero() {
+        held.view = v3(cam.fwd.x, cam.fwd.y + 1e-9, rl(0.0)).norm();
+    }
+    let rig = if rs.studio || studio && !own { studio_rig(lo, hi, if rs.photo { Some(held.view) } else { None }) } else { Vec::new() };
+    if let (Some(l), true) = (rig.first().or(sc.lights.first()), rs.photo && studio && world.sky) {
+        // The studio is a room, and its window is where the light comes from.
+        let d = l.pos.sub(lo.add(hi).mul(rl(0.5)));
+        world.room = v3(d.x, d.y + 1e-9, rl(0.0)).norm();
+        world.top = V3::splat(rl(0.15));
+        world.horizon = V3::splat(rl(0.35));
+        world.bottom = world.horizon;
+    }
+    let mut rlights: Vec<RLight> = room(sc.lights.len() + rig.len() + 1);
+    for (i, lt) in sc.lights.iter().chain(rig.iter()).enumerate() {
+        rlights.put(prep_light(lt, false, if rs.photo { 2 } else { u8::from(i >= sc.lights.len()) }));
     }
     // The scene's lights and the rig, which the statistics count.
     let nlights = rlights.len();
@@ -2301,12 +2852,13 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             sc.world.sun_strength,
             sc.world.sun_size,
         );
-        rlights.push(prep_light(&ws, true));
+        rlights.put(prep_light(&ws, true, 0));
     }
-    let cam = frame_camera(sc, lo, hi, rl(w.f64_in()) / h.f64_in());
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
+    // Light crosses a glass of water through six surfaces or more before it reaches a lamp.
+    let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
     let mut k = 0;
     while k < bvh.tris.len() {
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));
@@ -2318,11 +2870,11 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             let pw = ll * cl * 0.5;
             if pw > rl(0.0) {
                 ctx.emit_total += pw;
-                ctx.emit_tri.push(k.u32_in());
-                ctx.emit_le.push(le);
-                ctx.emit_ng.push(if cl > rl(1e-300) { cr.mul(1.0 / cl) } else { vf(0.0, 0.0, 1.0) });
-                ctx.emit_lum.push(ll);
-                ctx.emit_cdf.push(ctx.emit_total);
+                ctx.emit_tri.put(k.u32_in());
+                ctx.emit_le.put(le);
+                ctx.emit_ng.put(if cl > rl(1e-300) { cr.mul(1.0 / cl) } else { vf(0.0, 0.0, 1.0) });
+                ctx.emit_lum.put(ll);
+                ctx.emit_cdf.put(ctx.emit_total);
             }
         }
         k += 1;
@@ -2330,81 +2882,186 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = rl(w.f64_in()) / h.f64_in();
+    if !rs.meter || rs.tonemap > 2 && rs.tonemap < 6 {
+        held.gain = rl(1.0);
+    } else if held.gain <= rl(0.0) {
+        // Too much light by far would wash the colours out.
+        let lev = meter(&ctx, &cam, rs.seed, aspect, threads);
+        // The studio's own lights are set for the part, and lamps in it may be too weak; elsewhere the
+        // dark is taken as meant.
+        let (low, top) = if !studio { (0.0, 0.4) } else if own { (0.2, 0.4) } else if rs.photo { (0.27, 0.27) } else { (0.45, 0.45) };
+        held.gain = clamp((clamp(lev, rl(low), rl(top)) / fmax(lev, rl(1e-9))).powf(rl(0.75)), rl(0.01), rl(2.5));
+    }
+    let exp = (rl(2.0).powf(rs.exposure) * held.gain).get();
     // Render rows interleaved across threads.
-    let mut color = vec![V3::zero(); w.times(h)];
-    let mut alb = vec![V3::zero(); w.times(h)];
-    let mut nrm = vec![V3::zero(); w.times(h)];
-    let mut var = vec![rl(0.0); w.times(h)];
-    let mut cov = vec![rl(0.0); w.times(h)];
-    {
+    let mut rows = {
         let ctx_ref = &ctx;
         let cam_ref = &cam;
-        // One row: colour, albedo, normal and (variance, 0, 0) per pixel.
-        let seed = sc.render.seed;
-        let row = |y: usize| render_row(ctx_ref, cam_ref, seed, w, h, spp, aspect, y);
-        let rows = par_rows(h, threads, &row);
-        let mut y = 0;
-        while y < h {
-            let r = &(*rows.at(y));
-            let mut x = 0;
-            while x < w {
-                let i = y.times(w).plus(x);
-                (*color.at_mut(i)) = (*r.at(x));
-                (*alb.at_mut(i)) = (*r.at(w.plus(x)));
-                (*nrm.at_mut(i)) = (*r.at(w.times(2).plus(x)));
-                (*var.at_mut(i)) = (*r.at(w.times(3).plus(x / 3))).axis(x % 3);
-                (*cov.at_mut(i)) = (*r.at(w.times(3).plus(w.plus(2) / 3).plus(x / 3))).axis(x % 3);
-                x += 1;
+        let seed = sc.render.seed.wrapping_add((moment as u64).wrapping_mul(0x5851_F42D_4C95_7F2D));
+        trace_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads)
+    };
+    for (r, o) in rows.iter_mut().zip(sum.iter()) {
+        // The last makes it the mean of the moments.
+        blend(r, o, w, if last { rl(1.0) / moment.plus(1).f64() } else { rl(1.0) });
+    }
+    if !last {
+        std::mem::swap(sum, &mut rows);
+        rows.clear();
+    }
+    discard(ctx);
+    discard(env);
+    discard(bvh);
+    discard(edges);
+    discard(mats);
+    discard(tex);
+    discard(opaque);
+    discard(rlights);
+    let t_trace = clock() - t_start;
+    let spp = spp.times(moment.plus(1));
+    let h = if last { h } else { 0 };
+    let mut a: Vec<u8> = Vec::new();
+    if rs.transparent {
+        for r in &rows {
+            for v in r.span(w.times(12), w.times(13)) {
+                a.put((rl(f64::from(*v)) * 255.0 + 0.5).to_usize_in().min(255) as u8);
             }
-            y += 1;
         }
     }
-    let t_trace = clock() - t_start;
-    if rs.denoise && spp < 4096 {
-        color = denoise(&color, &alb, &nrm, &var, w, h, threads);
+    if h > 0 && rs.denoise && spp < 4096 {
+        rows = denoise(rows, w, h, threads);
+    }
+    let mut color = room(w.times(h));
+    for r in rows.iter_mut() {
+        // Each row is freed once it is copied, so the frame is never held twice.
+        let r = std::mem::take(r);
+        let mut x = 0;
+        while x < w {
+            color.put(pixel(&r, x, w));
+            x += 1;
+        }
     }
     let t_dn = clock() - t_start;
-    let exp = (2.0f64).powf(rs.exposure.get());
     // Bloom: auto turns on at night (a dark world with no sun).
     let bl = if rs.bloom >= rl(0.0) { rs.bloom } else if sc.world.sun_strength <= rl(0.0) && sc.world.horizon.max_comp() * sc.world.strength < rl(0.2) { rl(0.15) } else { rl(0.0) };
     // Transparent: no glow or lens, which would spread colour over pixels with alpha 0.
-    if bl > rl(0.0) && !rs.transparent {
+    if h > 0 && bl > rl(0.0) && !rs.transparent {
         color = bloom(&color, w, h, fmin(bl, rl(1.0)), rl(1.0) / exp);
     }
-    if rs.lens > rl(0.0) && !rs.transparent {
+    if h > 0 && rs.lens > rl(0.0) && !rs.transparent {
         color = lens(&color, w, h, rs.lens, cam.tan_half, sc.render.seed);
     }
     // Tone map and encode rows in parallel.
     let tm = rs.tonemap;
     let cr = &color;
-    let f = |y: usize| tone_row(cr, w, y, tm, exp);
-    let rows = par_rows(h, threads, &f);
-    let mut rgb = Vec::with_capacity(w.times(h).times(3));
+    let f = |y: usize| vec![tone_row(cr, w, y, tm, exp)];
+    let rows = par_rows(h, 1, threads, &f);
+    let mut rgb = room(w.times(h).times(3));
     for r in &rows {
         for c in r {
-            let mut k = 0;
-            while k < 3 {
-                rgb.push(c.axis(k).to_usize_in().min(255) as u8);
-                k += 1;
-            }
+            rgb.put(rl(f64::from(*c)).to_usize_in().min(255) as u8);
         }
     }
-    let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
-    let a = if rs.transparent { cov.iter().map(|v| (*v * 255.0 + 0.5).to_usize_in().min(255) as u8).collect() } else { Vec::new() };
+    let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
+    discard(rows);
+    discard(color);
     Image { w, h, rgb, a, stats }
+}
+
+/// Visible pixels and screen bounds for each scene part at the render camera and size, casting
+/// one ray through every pixel centre: the first mesh hit counts, glass included, with no lens,
+/// shading or transmission. An enabled ground plane can hide a part but is not a part.
+#[inline(never)]
+pub fn visibility(sc: &Scene) -> Visibility {
+    let rs = &sc.render;
+    let w = if rs.width < 8 { 8 } else { rs.width };
+    let h = if rs.height < 8 { 8 } else { rs.height };
+    let n = sc.parts.len();
+    // Render only the parts a render shows; if none are shown, all are.
+    let mut show = filled(n, false);
+    let mut any = false;
+    let mut i = 0;
+    while i < n {
+        if sc.shown(&sc.parts[i].0) {
+            (*show.at_mut(i)) = true;
+            any = true;
+        }
+        i += 1;
+    }
+    if !any {
+        i = 0;
+        while i < n {
+            (*show.at_mut(i)) = true;
+            i += 1;
+        }
+    }
+    let mut tris: Vec<Tri> = Vec::new();
+    let mut attrs: Vec<TriAttr> = Vec::new();
+    let mut lo = V3::splat(rl(1e300));
+    let mut hi = V3::splat(rl(-1e300));
+    i = 0;
+    while i < n {
+        if (*show.at(i)) {
+            let m = &sc.parts[i].1;
+            add_tris(&shade(m), i.u32_in(), u32::MAX, &mut tris, &mut attrs, &mut lo, &mut hi);
+        }
+        i += 1;
+    }
+    if tris.is_empty() {
+        lo = V3::splat(rl(-1.0));
+        hi = V3::splat(rl(1.0));
+    }
+    let bvh = Bvh::build(tris, attrs);
+    let cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
+    let ground_z = if rs.ground && !rs.transparent { Some(lo.z) } else { None };
+    // Each part's pixels, and their bounds: left, top, right, bottom.
+    let mut found: Vec<(usize, [usize; 4])> = filled(n, (0, [usize::MAX, usize::MAX, 0, 0]));
+    let mut dummy = V3::zero();
+    let mut st: Stack = [(0, 0, rl(0.0)); 64];
+    let mut y = 0;
+    while y < h {
+        let py = 1.0 - (rl(y.f64_in()) + 0.5) / h.f64_in() * 2.0;
+        let mut x = 0;
+        while x < w {
+            let px = (rl(x.f64_in()) + 0.5) / w.f64_in() * 2.0 - 1.0;
+            let (o, d) = cam.ray(px, py, rl(w.f64_in()) / h.f64_in());
+            if let Some(hit) = bvh.traverse(o, d, rl(1e30), None, &mut dummy, &mut st) {
+                let mut seen = true;
+                if let Some(gz) = ground_z {
+                    if d.z.abs() > rl(1e-12) {
+                        let tg = (gz - o.z) / d.z;
+                        if tg > rl(1e-7) && tg < hit.t * rl(1.0 + 1e-7) {
+                            seen = false;
+                        }
+                    }
+                }
+                if seen {
+                    let si = (*bvh.attrs.at(hit.tri)).mat as usize;
+                    if si < n {
+                        let (k, [l, t, r, b]) = (*found.at(si));
+                        (*found.at_mut(si)) = (k.plus(1), [l.min(x), t.min(y), r.max(x.plus(1)), b.max(y.plus(1))]);
+                    }
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    let pixels = found.iter().map(|f| f.0).collect();
+    let bbox = found.iter().map(|f| if f.0 > 0 { Some(f.1) } else { None }).collect();
+    Visibility { w, h, pixels, bbox }
 }
 
 /// Row y of the image tone mapped with curve `tm` at exposure `exp`: 255 x the sRGB value plus
 /// a half, per channel.
 #[inline(never)]
-fn tone_row(color: &Vec<V3>, w: usize, y: usize, tm: usize, exp: f64) -> Vec<V3> {
-    let mut row = Vec::with_capacity(w);
+fn tone_row(color: &Vec<V3>, w: usize, y: usize, tm: usize, exp: f64) -> Vec<f32> {
+    let mut row = room(w.times(3));
     let mut i = y.times(w);
     while i < y.plus(1).times(w) {
         let c = (*color.at(i));
-        let ag = if tm == 1 { agx(c.mul(rl(exp))) } else { V3::zero() };
+        let ag = if tm == 1 { agx(c.mul(rl(exp))) } else if tm == 6 { film(c.mul(rl(exp))) } else { V3::zero() };
         let q = |k: usize| clamp(srgb(tone(tm, c.axis(k) * exp, ag.axis(k))), rl(0.0), rl(1.0)) * 255.0 + 0.5;
-        row.push(v3(q(0), q(1), q(2)));
+        row.extend_from_slice(&[q(0).to_f32(), q(1).to_f32(), q(2).to_f32()]);
         i += 1;
     }
     row
@@ -2418,19 +3075,23 @@ fn tone(tm: usize, v: Real, agx: Real) -> Real {
         3 | 4 | 5 => clamp(v, rl(0.0), rl(1.0)),
         2 => clamp(1.0 - (-v * 1.2).exp(), rl(0.0), rl(1.0)),
         1 => agx,
+        6 => 0.5 * (agx + aces(v * 0.8)),
         _ => aces(v * 0.8),
     }
 }
 
-/// Bilinear lookup of channel ch at pixel coordinates (x, y), clamped to the frame.
+/// Bilinear lookup at pixel coordinates (x, y), clamped to the frame.
 #[inline(never)]
-fn bil(c: &Vec<V3>, w: usize, h: usize, x: Real, y: Real, ch: usize) -> Real {
+fn bil(c: &Vec<V3>, w: usize, h: usize, x: Real, y: Real) -> V3 {
     let (fx, fy) = (clamp(x - 0.5, rl(0.0), rl(w.f64_in()) - 1.001), clamp(y - 0.5, rl(0.0), rl(h.f64_in()) - 1.001));
     let (x0, y0) = (fx.to_usize_in(), fy.to_usize_in());
     let (tx, ty) = (fx - fx.floor(), fy - fy.floor());
-    let at = |xx: usize, yy: usize| (*c.at(yy.min(h.minus(1)).times(w).plus(xx.min(w.minus(1))))).axis(ch);
-    let (x1, y1) = (x0.plus(1), y0.plus(1));
-    (at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx) * (1.0 - ty) + (at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx) * ty
+    let row = |yy: usize| {
+        let i = yy.min(h.minus(1)).times(w);
+        let at = |xx: usize| *c.at(i.plus(xx.min(w.minus(1))));
+        at(x0).mul(1.0 - tx).add(at(x0.plus(1)).mul(tx))
+    };
+    row(y0).mul(1.0 - ty).add(row(y0.plus(1)).mul(ty))
 }
 
 /// Lens and film, strength k: cos^4 vignetting, lateral chromatic aberration (red pushed out,
@@ -2438,7 +3099,7 @@ fn bil(c: &Vec<V3>, w: usize, h: usize, x: Real, y: Real, ch: usize) -> Real {
 #[inline(never)]
 fn lens(c: &Vec<V3>, w: usize, h: usize, k: Real, tan_half: Real, seed: u64) -> Vec<V3> {
     let (cx, cy) = (rl(w.f64_in()) * 0.5, rl(h.f64_in()) * 0.5);
-    let mut out = Vec::with_capacity(c.len());
+    let mut out = room(c.len());
     let mut i = 0;
     while i < c.len() {
         let (xi, yi) = (i.modulo(w), i.over(w));
@@ -2446,8 +3107,9 @@ fn lens(c: &Vec<V3>, w: usize, h: usize, k: Real, tan_half: Real, seed: u64) -> 
         let (dx, dy) = (x - cx, y - cy);
         let t2 = (dx * dx + dy * dy) / (cy * cy) * tan_half * tan_half;
         let e = k * 0.002;
-        let v = (1.0 + k * (1.0 / ((1.0 + t2) * (1.0 + t2)) - 1.0)) * (1.0 + k * 0.08 * (hash3(xi.i64(), yi.i64(), seed.cast_signed()) - 0.5));
-        out.push(v3(bil(c, w, h, cx + dx * (1.0 + e), cy + dy * (1.0 + e), 0), (*c.at(i)).y, bil(c, w, h, cx + dx * (1.0 - e), cy + dy * (1.0 - e), 2)).mul(v));
+        let v = (1.0 + k * (1.0 / ((1.0 + t2) * (1.0 + t2)) - 1.0)) * (1.0 + k * 0.08 * (hash(xi.i64(), yi.i64(), seed.cast_signed()) - 0.5));
+        let at = |s: Real| bil(c, w, h, cx + dx * s, cy + dy * s);
+        out.put(v3(at(1.0 + e).x, (*c.at(i)).y, at(1.0 - e).z).mul(v));
         i += 1;
     }
     out
@@ -2472,7 +3134,7 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
     while p < 12 {
         // Alternate axes: (lines, length, element stride, line stride).
         let (n, len, es, ls) = if p % 2 == 0 { (h, w, 1, w) } else { (w, h, w, 1) };
-        let mut pre = vec![V3::zero(); len.plus(1)];
+        let mut pre = filled(len.plus(1), V3::zero());
         let mut l = 0;
         while l < n {
             let mut i = 0;
@@ -2503,105 +3165,350 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
     out
 }
 
-/// Row y of the denoiser's input: the demodulated irradiance of each pixel, then (its standard
-/// error, 0, 0). Firefly rejection: a pixel far brighter than all 8 neighbours is pulled down to
-/// the brightest neighbour.
+/// Images are rows of planes: all of a row's x, then its y and so on, then room to load lanes
+/// past the end. A render has 12: colour and its variance, albedo and its, normal and its (see
+/// `render_row`), then coverage if transparent.
+pub type Rows = Vec<Vec<f32>>;
+
+/// The three planes from `i`, `w` apart, as a V3.
+fn pixel(row: &Vec<f32>, i: usize, w: usize) -> V3 {
+    let at = |k: usize| rl(f64::from(*row.at(i.plus(w.times(k)))));
+    v3(at(0), at(1), at(2))
+}
+
+/// Sets those, and a fourth. Squares of what is kept fit an f32.
+fn set_pixel(row: &mut Vec<f32>, i: usize, w: usize, c: V3, v: Real) {
+    let mut k = 0;
+    for x in [c.x, c.y, c.z, v] {
+        (*row.at_mut(i.plus(w.times(k)))) = fmin(x, rl(1e15)).to_f32();
+        k = k.plus(1);
+    }
+}
+
+/// Eight lanes from `i` of `v`.
+#[inline(always)]
+fn load(v: &Vec<f32>, i: usize) -> f32x8 {
+    match v.get(i..i.plus(8)) {
+        Some([a, b, c, d, e, f, g, h]) => f32x8::from_array([*a, *b, *c, *d, *e, *f, *g, *h]),
+        _ => f32x8::splat(0.0),
+    }
+}
+
+/// The same of three planes of `n`.
+#[inline(always)]
+fn load3(v: &Vec<f32>, i: usize, n: usize) -> [f32x8; 3] {
+    [load(v, i), load(v, i.plus(n)), load(v, i.plus(n.times(2)))]
+}
+
+#[inline(always)]
+fn store(v: &mut Vec<f32>, i: usize, x: f32x8) {
+    if let Some(to) = v.get_mut(i..i.plus(8)) {
+        to.copy_from_slice(&x.to_array());
+    }
+}
+
+/// What the denoiser takes for row y of `t`: each pixel's colour, then its variances (colour,
+/// albedo, normal). Firefly rejection: a channel far brighter than in all 8 neighbours is pulled
+/// down to twice the brightest. The variances are those of the 3x3 pixels around, or the pixel's
+/// own where it is noisier, as few samples tell little about noise. Last, how much more noise
+/// than that two of the passes allow for: up to 3.5 times on even surfaces in light so poor that
+/// the noise is a good part of it, where some pixels saw too few bright paths to know of them.
 #[inline(never)]
-fn denoise_prep(c: &Vec<V3>, alb: &Vec<V3>, var: &Vec<Real>, w: usize, h: usize, y: usize) -> Vec<V3> {
-    let mut out = vec![V3::zero(); w.times(2)];
+fn denoise_prep(t: &Rows, w: usize, h: usize, y: usize) -> Vec<f32> {
+    let mut out = filled(w.times(7), 0.0f32);
+    let row = t.at(y);
     let mut x = 0;
     while x < w {
-        let i = y.times(w).plus(x);
-        let mut nmax = rl(0.0);
-        let mut vs = rl(0.0);
-        let mut dy = -1i64;
-        while dy <= 1 {
-            let mut dx = -1i64;
-            while dx <= 1 {
-                let xx = x.i64().plus(dx);
-                let yy = y.i64().plus(dy);
-                if xx >= 0 && yy >= 0 && xx < w.i64() && yy < h.i64() {
-                    let j = yy.usize().times(w).plus(xx.usize());
-                    vs += (*var.at(j));
-                    if dx != 0 || dy != 0 {
-                        nmax = fmax(nmax, (*c.at(j)).lum());
-                    }
+        let ci = pixel(row, x, w);
+        let v = pixel(row, x.plus(w.times(3)), w.times(4));
+        let mut nmax = V3::zero();
+        let mut vs = V3::zero();
+        let mut cs = V3::zero();
+        let mut k = 0;
+        while k < 9 {
+            let (xx, yy) = (x.plus(k % 3), y.plus(k / 3));
+            if xx >= 1 && yy >= 1 && xx <= w && yy <= h {
+                let (q, j) = (t.at(yy.minus(1)), xx.minus(1));
+                vs = vs.add(pixel(q, j.plus(w.times(3)), w.times(4)));
+                let c = pixel(q, j, w);
+                cs = cs.add(c);
+                if k != 4 {
+                    nmax = nmax.max(c);
                 }
-                dx += 1;
             }
-            dy += 1;
+            k = k.up();
         }
-        let lim = nmax * 2.0 + 0.02;
         // One with a standard error under half its value (several samples agree) is a real
         // glint, not a firefly, and stays.
-        let li = (*c.at(i)).lum();
-        let ci = if li > lim && (*var.at(i)).sqrt() * 2.0 > li { (*c.at(i)).mul(lim / li) } else { (*c.at(i)) };
-        let a = (*alb.at(i));
-        (*out.at_mut(x)) = v3(ci.x / fmax(a.x, rl(0.01)), ci.y / fmax(a.y, rl(0.01)), ci.z / fmax(a.z, rl(0.01)));
-        // Standard error of the demodulated pixel, from the 3x3 mean variance.
-        (*out.at_mut(w.plus(x))).x = (vs / 9.0).sqrt() / fmax(a.lum(), rl(0.01));
-        x += 1;
+        let se = v.x.sqrt() * 2.0;
+        let cut = |v: Real, m: Real| if v > m * 2.0 + 0.02 && se > v { m * 2.0 + 0.02 } else { v };
+        let q = v3(cut(ci.x, nmax.x), cut(ci.y, nmax.y), cut(ci.z, nmax.z));
+        let s = q.lum() / fmax(ci.lum(), rl(1e-30));
+        let vs = vs.mul(rl(1.0 / 9.0));
+        let v = v.max(vs);
+        let share = vs.x / (vs.x + cs.len2() / 81.0 + 1e-4);
+        let more = 1.0 + 2.5 * clamp((share - 0.07) * 20.0, rl(0.0), rl(1.0)) / (1.0 + 20000.0 * (v.y + v.z));
+        set_pixel(&mut out, x, w, q, v.x * s * s);
+        (*out.at_mut(w.times(4).plus(x))) = v.y.to_f32();
+        (*out.at_mut(w.times(5).plus(x))) = v.z.to_f32();
+        (*out.at_mut(w.times(6).plus(x))) = more.to_f32();
+        x = x.up();
     }
     out
 }
 
-/// Edge-aware a-trous wavelet filter guided by albedo and normals. Lighting
-/// is filtered on demodulated irradiance so textures stay sharp.
-fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize, h: usize, threads: usize) -> Vec<V3> {
-    let n = w.times(h);
-    // Demodulated irradiance and its standard error, rows in parallel.
-    let f = |y: usize| denoise_prep(c, alb, var, w, h, y);
-    let rows = par_rows(h, threads, &f);
-    let mut irr: Vec<V3> = Vec::with_capacity(n);
-    let mut sd: Vec<Real> = Vec::with_capacity(n);
-    for r in &rows {
+/// Denoises a render by averaging each pixel with those around that differ from it by no more
+/// than their noise explains (non-local means: Buades 2005, with the noise terms of Rousselle
+/// et al. 2012), judged on 3x3 patches of colour and on the pixel's albedo and normal. Those are
+/// averages over the pixel's samples and as noisy as its colour where the lens blurs an edge, so
+/// they carry variances too. Light and albedo are filtered apart: colour is divided by the
+/// filtered albedo, so faint textures survive noise, plus 0.2, so dark paint doesn't raise it.
+fn denoise(mut t: Rows, w: usize, h: usize, threads: usize) -> Rows {
+    let tr = &t;
+    let f = |y: usize| vec![denoise_prep(tr, w, h, y)];
+    let mut from = par_rows(h, 1, threads, &f);
+    let mut more = room(h);
+    for (r, q) in t.iter_mut().zip(from.iter_mut()) {
+        let q = std::mem::take(q);
+        let mut m = filled(w, 0.0f32);
+        copy(&mut m, 0, &q, w.times(6), w);
+        more.put(m);
+        let mut k = 0;
+        // Planes 0 to 3, 7 and 11.
+        while k < 6 {
+            let to = if k < 4 { k } else { k.times(4).minus(9) };
+            copy(r, to.times(w), &q, k.times(w), w);
+            k = k.up();
+        }
+    }
+    let mut a = denoise_pass(&t, 4, &t, w, h, 1, threads);
+    a = denoise_pass(&a, 0, &t, w, h, 2, threads);
+    for (r, q) in t.iter_mut().zip(a.iter()) {
         let mut x = 0;
         while x < w {
-            irr.push((*r.at(x)));
-            sd.push((*r.at(w.plus(x))).x);
-            x += 1;
+            let d = pixel(q, x, w).add(V3::splat(rl(0.2)));
+            let i = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+            let v = rl(f64::from(*r.at(x.plus(w.times(3))))) * (i.len2() / 3.0);
+            let c = pixel(r, x, w).hadamard(i);
+            set_pixel(r, x, w, c, v);
+            x = x.up();
         }
     }
-    let mut cur = irr;
-    let iters = 4;
-    let mut it = 0;
-    while it < iters {
-        let step = 1usize.lsh(it.u32_in());
-        let mut next = vec![V3::zero(); n];
-        {
-            let cr = &cur;
-            let sr = &sd;
-            let f = |y: usize| atrous_row(cr, sr, nrm, alb, w, h, y, step);
-            let rows = par_rows(h, threads, &f);
-            let mut y = 0;
-            while y < h {
-                next.span_mut(y.times(w), (y.plus(1)).times(w)).copy_from_slice(&(*rows.at(y)));
-                y += 1;
+    let mut c = denoise_pass(&t, 0, &t, w, h, 1, threads);
+    // The light in `t` is done with: its place takes the albedo, to free that.
+    for (r, q) in t.iter_mut().zip(a.iter()) {
+        copy(r, 0, q, 0, w.times(3));
+    }
+    discard(a);
+    let mut step = 2;
+    while step < 16 {
+        // Not the first, which would run blurred edges together.
+        if step != 4 {
+            allow(&mut c, &more, w, false);
+        }
+        c = denoise_pass(&c, 0, &t, w, h, step, threads);
+        if step == 2 {
+            allow(&mut c, &more, w, true);
+        }
+        step = step.times(2);
+    }
+    for (r, q) in c.iter_mut().zip(t.iter()) {
+        let mut x = 0;
+        while x < w {
+            let c = pixel(r, x, w).hadamard(pixel(q, x, w).add(V3::splat(rl(0.2))));
+            set_pixel(r, x, w, c, rl(0.0));
+            x = x.up();
+        }
+    }
+    c
+}
+
+/// Multiplies the variances of `c` by `more`, or divides them.
+#[inline(never)]
+fn allow(c: &mut Rows, more: &Rows, w: usize, undo: bool) {
+    for (r, m) in c.iter_mut().zip(more.iter()) {
+        let mut x = 0;
+        while x < w {
+            let m = rl(f64::from(*m.at(x)));
+            let v = r.at_mut(x.plus(w.times(3)));
+            *v = (rl(f64::from(*v)) * if undo { 1.0 / m } else { m }).to_f32();
+            x = x.up();
+        }
+    }
+}
+
+/// Copies n values of `from`, from i on, to `to`, from k on.
+#[inline(never)]
+fn copy(to: &mut Vec<f32>, k: usize, from: &Vec<f32>, i: usize, n: usize) {
+    if let (Some(a), Some(b)) = (to.get_mut(k..k.plus(n)), from.get(i..i.plus(n))) {
+        a.copy_from_slice(b);
+    }
+}
+
+/// One pass over the four planes of `cur` from `base` on, with taps `step` apart; the fourth
+/// becomes the variance left. `t` holds the albedo, the normal and their variances.
+#[inline(never)]
+fn denoise_pass(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, step: usize, threads: usize) -> Rows {
+    let f = |y: usize| denoise_band(cur, base.times(w), t, w, h, y, step);
+    par_rows(h, BAND, threads, &f)
+}
+
+/// Rows filtered together, which share their patches' distances.
+const BAND: usize = 8;
+
+/// How much farther apart four pairs of values are than their noise explains: the squared
+/// distance less the noise's share of it, over `k` times the noise, plus `rel` times the
+/// values' size and `least`.
+#[inline(always)]
+fn apart(p: [f32x8; 3], q: [f32x8; 3], vp: f32x8, vq: f32x8, k: f32, rel: f32, least: f32) -> f32x8 {
+    let dot = |a: [f32x8; 3], b: [f32x8; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let e = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let v = vp + vq;
+    (dot(e, e) - vp - vp.simd_lt(vq).select(vp, vq)) / (f32x8::splat(k) * v + f32x8::splat(rel) * (dot(p, p) + dot(q, q)) + f32x8::splat(least))
+}
+
+/// BAND rows from y0 of one pass.
+#[inline(never)]
+fn denoise_band(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, y0: usize, step: usize) -> Rows {
+    let kernel = [0.0625f32, 0.25, 0.375, 0.25, 0.0625];
+    let (w3, w4) = (base.plus(w.times(3)), w.times(4));
+    let y1 = y0.plus(BAND).min(h);
+    // Rows of the band's own images are `wide` apart, so that lanes past a row's end stay off
+    // the next: weighted sums of three channels and of the variance, then of the weights.
+    let wide = w.plus(10);
+    let part = y1.minus(y0).times(wide);
+    let mut sums = filled(part.times(5).plus(8), 0.0f32);
+    // Colour distances of the band's rows and one more on each side.
+    let mut dist = filled(part.plus(wide.times(2)), 0.0f32);
+    // Their sums over three rows, from element 1 on.
+    let mut col = filled(wide, 0.0f32);
+    let back = step.times(2);
+    let (zero, one) = (f32x8::splat(0.0), f32x8::splat(1.0));
+    let most = |a: f32x8, b: f32x8| a.simd_gt(b).select(a, b);
+    let mut tap = 0usize;
+    while tap < 25 {
+        // Pixel (x, y) meets (x + ox - back, y + oy - back), for x from lo to hi, y from top to end.
+        let (ox, oy) = ((tap % 5).times(step), (tap / 5).times(step));
+        let ky = f32x8::splat(kernel[tap % 5]) * f32x8::splat(kernel[tap / 5]);
+        let own = tap == 12;
+        tap += 1;
+        let (lo, hi) = (back.max(ox).minus(ox), w.plus(back).max(ox).minus(ox).min(w));
+        let (top, end) = (back.max(oy).minus(oy), h.plus(back).max(oy).minus(oy).min(h));
+        if lo >= hi {
+            continue;
+        }
+        let first = y0.max(1).minus(1).max(top);
+        let last = y1.plus(1).min(end);
+        // A pixel is no distance from itself.
+        let mut y = if own { last } else { first };
+        while y < last {
+            let (p, q) = (cur.at(y), cur.at(y.plus(oy).minus(back)));
+            let to = y.plus(1).minus(y0).times(wide);
+            let mut x = lo;
+            while x < hi {
+                let (i, j) = (x, x.plus(ox).minus(back));
+                let d = apart(load3(p, base.plus(i), w), load3(q, base.plus(j), w), load(p, w3.plus(i)), load(q, w3.plus(j)), 0.5, 2e-4, 3e-6);
+                store(&mut dist, to.plus(x), d);
+                x = x.plus(8);
             }
+            y = y.plus(1);
         }
-        cur = next;
-        // Each pass averages ~4 effective samples: the noise halves.
-        for v in sd.iter_mut() {
-            *v *= 0.7;
+        y = y0.max(top);
+        while y < y1.min(end) {
+            // Each distance becomes the mean over the 3x3 patch; the frame's edge counts twice.
+            let (from, to) = (y.max(first.plus(1)).minus(1), y.plus(2).min(last));
+            let mut x = lo;
+            while x < hi {
+                let mut s = zero;
+                let mut p = from;
+                while p < to {
+                    s = s + load(&dist, p.plus(1).minus(y0).times(wide).plus(x));
+                    p = p.plus(1);
+                }
+                store(&mut col, x.plus(1), s);
+                x = x.plus(8);
+            }
+            (*col.at_mut(lo)) = (*col.at(lo.plus(1)));
+            (*col.at_mut(hi.plus(1))) = (*col.at(hi));
+            let z = y.plus(oy).minus(back);
+            let (p, q, tp, tq) = (cur.at(y), cur.at(z), t.at(y), t.at(z));
+            let row = y.minus(y0).times(wide);
+            let mean = one / f32x8::splat(rl(to.minus(from).times(3).f64_in()).to_f32());
+            x = lo;
+            while x < hi {
+                let (i, j) = (x, x.plus(ox).minus(back));
+                let m = (load(&col, x) + load(&col, x.plus(1)) + load(&col, x.plus(2))) * mean;
+                let mut g = ky;
+                if !own {
+                    // Albedo from plane 4, normal from 8, each before its variance. Normals may
+                    // differ more, so that curved surfaces are averaged over enough pixels.
+                    let mut s = zero;
+                    for (k, least) in [(w4, 0.006f32), (w4.times(2), 0.036)] {
+                        let (i, j) = (i.plus(k), j.plus(k));
+                        s = most(s, apart(load3(tp, i, w), load3(tq, j, w), load(tp, i.plus(w.times(3))), load(tq, j.plus(w.times(3))), 1.2, 0.0, least));
+                    }
+                    // Where colour is still mostly noise, surfaces count for less: a lone pixel on
+                    // a corner would find none like it.
+                    let c = load3(p, base.plus(i), w);
+                    let l = f32x8::splat(1e-4) + c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+                    let s = s * (l / (l + f32x8::splat(5.0) * load(p, w3.plus(i))));
+                    // Near exp(-distance), but 0 from 4 on and at most 1.
+                    let f = most(one - f32x8::splat(0.25) * most(s, m), zero);
+                    let f = f * f;
+                    g = f * f * ky;
+                }
+                let c = load3(q, base.plus(j), w);
+                let mut o = row.plus(x);
+                for v in [c[0] * g, c[1] * g, c[2] * g, load(q, w3.plus(j)) * g * g, g] {
+                    let t = load(&sums, o) + v;
+                    store(&mut sums, o, t);
+                    o = o.plus(part);
+                }
+                x = x.plus(8);
+            }
+            y = y.plus(1);
         }
-        it += 1;
     }
-    let mut out = Vec::with_capacity(n);
-    let mut i = 0;
-    while i < n {
-        let a = (*alb.at(i));
-        out.push(v3((*cur.at(i)).x * fmax(a.x, rl(0.01)), (*cur.at(i)).y * fmax(a.y, rl(0.01)), (*cur.at(i)).z * fmax(a.z, rl(0.01))));
-        i += 1;
+    let mut x = 0;
+    while x < part {
+        let o = x.plus(part.times(4));
+        let r = one / most(load(&sums, o), f32x8::splat(1e-30));
+        store(&mut sums, o, r);
+        x = x.plus(8);
+    }
+    let mut out = room(BAND);
+    let mut y = y0;
+    while y < y1 {
+        let mut row = filled(w4.plus(8), 0.0f32);
+        let mut k = 0;
+        // In this order, as lanes past a plane's end reach into the next.
+        while k < 4 {
+            let mut x = 0;
+            while x < w {
+                let o = y.minus(y0).times(wide).plus(x);
+                let r = load(&sums, o.plus(part.times(4)));
+                let mut v = load(&sums, o.plus(part.times(k))) * r;
+                if k == 3 {
+                    // Neighbours averaged before share noise, so less of it goes than the
+                    // weights say.
+                    v = v * r;
+                    v = (v * (v * load(cur.at(y), w3.plus(x))).sqrt()).sqrt();
+                }
+                store(&mut row, w.times(k).plus(x), v);
+                x = x.plus(8);
+            }
+            k += 1;
+        }
+        out.put(row);
+        y += 1;
     }
     out
 }
 
-/// One row of the image: colour, albedo, normal and (variance, 0, 0) per pixel.
+/// One row of the image: colour, albedo and normal, each with its variance, then coverage.
 #[inline(never)]
-fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize) -> Vec<V3> {
-    // Colour, albedo, normal, then variance and coverage packed three to a V3.
-    let nv = w.plus(2) / 3;
-    let mut rc = vec![V3::zero(); w.times(3).plus(nv.times(2))];
+fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: usize, aspect: Real, y: usize) -> Vec<f32> {
+    let mut rc = filled(w.times(if ctx_ref.clear { 13 } else { 12 }).plus(8), 0.0f32);
     // BVH traversal stack, set up once per row.
     let mut st: Stack = [(0, 0, rl(0.0)); 64];
     let mut x = 0;
@@ -2610,240 +3517,81 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
         let mut acc = V3::zero();
         let mut aa = V3::zero();
         let mut an = V3::zero();
-        let mut l2 = rl(0.0);
+        let mut l2 = V3::zero();
         let mut hits = 0usize;
         let mut s = 0;
         while s < spp {
             rng.start((s & 0xffff_ffff) as u32);
             let px = (x.f64_in() + rng.f()) / (w.f64_in()) * 2.0 - 1.0;
             let py = 1.0 - (y.f64_in() + rng.f()) / (h.f64_in()) * 2.0;
-            let (o, d) = if cam_ref.ortho {
-                let o = cam_ref
-                    .pos
-                    .add(cam_ref.right.mul(px * cam_ref.ortho_h * aspect))
-                    .add(cam_ref.up.mul(py * cam_ref.ortho_h));
-                (o, cam_ref.fwd)
-            } else {
-                let dir = cam_ref
-                    .fwd
-                    .add(cam_ref.right.mul(px * cam_ref.tan_half * aspect))
-                    .add(cam_ref.up.mul(py * cam_ref.tan_half))
-                    .norm_in();
-                if cam_ref.aperture > rl(0.0) {
-                    let fp = cam_ref.pos.add(dir.mul(cam_ref.focus / dir.dot(cam_ref.fwd)));
-                    let r = cam_ref.aperture * 0.5 * rng.f().sqrt();
-                    let phi = 2.0 * PI * rng.f();
-                    let o = cam_ref.pos.add(cam_ref.right.mul(r * phi.cos())).add(cam_ref.up.mul(r * phi.sin()));
-                    (o, fp.sub(o).norm_in())
-                } else {
-                    (cam_ref.pos, dir)
-                }
-            };
+            let (mut o, mut d) = cam_ref.ray(px, py, aspect);
+            if cam_ref.aperture > rl(0.0) && !cam_ref.ortho {
+                let fp = cam_ref.pos.add(d.mul(cam_ref.focus / d.dot(cam_ref.fwd)));
+                let r = cam_ref.aperture * 0.5 * rng.f().sqrt();
+                let phi = 2.0 * PI * rng.f();
+                o = cam_ref.pos.add(cam_ref.right.mul(r * phi.cos())).add(cam_ref.up.mul(r * phi.sin()));
+                d = fp.sub(o).norm_in();
+            }
             let (c, a, n, miss) = trace(ctx_ref, o, d, &mut rng, &mut st);
             // Transparent: the colour is the mean of the rays that hit (straight alpha).
             if !(miss && ctx_ref.clear) {
-                let cc = if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c } else { V3::zero() };
+                let ok = |c: V3| if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c } else { V3::zero() };
+                let (cc, a, n) = (ok(c), ok(a), ok(n));
                 acc = acc.add(cc);
-                l2 += cc.lum() * cc.lum();
                 aa = aa.add(a);
                 an = an.add(n);
+                l2 = l2.add(v3(cc.len2(), a.len2(), n.len2()));
                 hits = hits.plus(1);
             }
             s += 1;
         }
         let inv = rl(1.0) / hits.max(1).f64_in();
-        (*rc.at_mut(x)) = acc.mul(inv);
-        (*rc.at_mut(w.plus(x))) = aa.mul(inv);
-        (*rc.at_mut(w.times(2).plus(x))) = an.mul(inv);
-        // Variance of the pixel mean (luminance), packed three to a V3.
-        let ml = acc.lum() * inv;
-        let vv = fmax(l2 * inv - ml * ml, rl(0.0)) * inv;
-        let cv = rl(hits.f64_in()) / spp.f64_in();
-        let vi = w.times(3).plus(x / 3);
-        let mut cell = (*rc.at(vi));
-        let mut cc = (*rc.at(vi.plus(nv)));
-        if x % 3 == 0 {
-            cell.x = vv;
-            cc.x = cv;
-        } else if x % 3 == 1 {
-            cell.y = vv;
-            cc.y = cv;
-        } else {
-            cell.z = vv;
-            cc.z = cv;
+        // Variances of the pixel means, over the three channels.
+        let of = |s: Real, m: V3| fmax(s * inv - m.mul(inv).len2(), rl(0.0)) * inv;
+        set_pixel(&mut rc, x, w, acc.mul(inv), of(l2.x, acc));
+        set_pixel(&mut rc, x.plus(w.times(4)), w, aa.mul(inv), of(l2.y, aa));
+        set_pixel(&mut rc, x.plus(w.times(8)), w, an.mul(inv), of(l2.z, an));
+        if ctx_ref.clear {
+            (*rc.at_mut(x.plus(w.times(12)))) = (rl(hits.f64_in()) / spp.f64_in()).to_f32();
         }
-        (*rc.at_mut(vi)) = cell;
-        (*rc.at_mut(vi.plus(nv))) = cc;
         x += 1;
     }
     rc
 }
 
-/// Four lanes of V3 components.
-type V4 = [f64x4; 3];
-
-/// The V3s at indices `i` of `v`, as lanes.
-#[inline(always)]
-fn gather(v: &Vec<V3>, i: [usize; 4]) -> V4 {
-    let (a, b, c, d) = ((*v.at(i[0])), (*v.at(i[1])), (*v.at(i[2])), (*v.at(i[3])));
-    [
-        f64x4::from_array([a.x.get(), b.x.get(), c.x.get(), d.x.get()]),
-        f64x4::from_array([a.y.get(), b.y.get(), c.y.get(), d.y.get()]),
-        f64x4::from_array([a.z.get(), b.z.get(), c.z.get(), d.z.get()]),
-    ]
-}
-
-#[inline(always)]
-fn lum4(q: V4) -> f64x4 {
-    f64x4::splat(0.2126) * q[0] + f64x4::splat(0.7152) * q[1] + f64x4::splat(0.0722) * q[2]
-}
-
-/// Adds the five taps of kernel row `yy` around the n <= 4 pixels from x, as lanes, to `sum`
-/// and `ws`; `c` holds their normals, albedos, luminances and inverse noise levels. Out of line
-/// so the 5x5 loop of `atrous_row` isn't unrolled 25 times.
+/// Runs f on every band of `n` rows of 0..h, given its first; each thread takes the next not yet
+/// started (so a slow or descheduled thread holds up no one). Returns the rows in order. One
+/// non-generic helper keeps the binary small.
 #[inline(never)]
-fn atrous_line(cur: &Vec<V3>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usize, x: usize, n: usize, yy: usize, step: usize, ky: Real, c: &(V4, V4, f64x4, f64x4), sum: &mut V4, ws: &mut f64x4) {
-    let kernel = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
-    let (pn, pa, pl, inv_s) = c;
-    let zero = f64x4::splat(0.0);
-    let mut dx = 0;
-    while dx < 5 {
-        // A tap off the frame is left out.
-        let mut qi = [yy.times(w); 4];
-        let mut bits = 0u64;
-        let mut j = 0;
-        while j < n {
-            let xx = x.plus(j).i64().plus((dx.i64().minus(2)).times(step.i64()));
-            if xx >= 0 && xx < w.i64() {
-                (*qi.at_mut(j)) = yy.times(w).plus(xx.usize());
-                bits |= 1u64.lsh(j.u32_in());
-            }
-            j += 1;
-        }
-        if bits != 0 {
-            let on = mask64x4::from_bitmask(bits);
-            let q = gather(cur, qi);
-            let nq = gather(nrm, qi);
-            let aq = gather(alb, qi);
-            let dot = pn[0] * nq[0] + pn[1] * nq[1] + pn[2] * nq[2];
-            let mut wn = dot.simd_gt(zero).select(dot, zero);
-            wn = wn * wn;
-            wn = wn * wn;
-            wn = wn * wn;
-            wn = wn * wn;
-            wn = wn * wn; // ^32
-            let (ex, ey, ez) = (pa[0] - aq[0], pa[1] - aq[1], pa[2] - aq[2]);
-            let da = ex * ex + ey * ey + ez * ez;
-            let dl = (*pl - lum4(q)).abs() * *inv_s;
-            let a = (-(da * f64x4::splat(50.0)) - dl).to_array();
-            let e = f64x4::from_array([rl(a[0]).exp().get(), rl(a[1]).exp().get(), rl(a[2]).exp().get(), rl(a[3]).exp().get()]);
-            let wgt = f64x4::splat((kernel[dx] * ky).get()) * wn * e;
-            let mut k = 0;
-            while k < 3 {
-                sum[k] = on.select(sum[k] + q[k] * wgt, sum[k]);
-                k += 1;
-            }
-            *ws = on.select(*ws + wgt, *ws);
-        }
-        dx += 1;
-    }
-}
-
-/// One row of one a-trous pass, weighted by normal, albedo and luminance; four pixels at a
-/// time, as lanes.
-fn atrous_row(cur: &Vec<V3>, sd: &Vec<Real>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usize, h: usize, y: usize, step: usize) -> Vec<V3> {
-    let kernel = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
-    let mut out = Vec::with_capacity(w);
-    let mut x = 0;
-    while x < w {
-        let n = w.minus(x).min(4);
-        let mut ci = [y.times(w).plus(x); 4];
-        let (mut pl, mut is) = ([0.0f64; 4], [0.0f64; 4]);
-        let mut j = 0;
-        while j < n {
-            ci[j] = y.times(w).plus(x.plus(j));
-            let l = (*cur.at(ci[j])).lum();
-            pl[j] = l.get();
-            // Luminance edge-stopping scaled by the local noise level (SVGF).
-            is[j] = (1.0 / (4.0 * (*sd.at(ci[j])) + 0.02 * l + 1e-4)).get();
-            j += 1;
-        }
-        let c = (gather(nrm, ci), gather(alb, ci), f64x4::from_array(pl), f64x4::from_array(is));
-        let mut sum = [f64x4::splat(0.0); 3];
-        let mut ws = f64x4::splat(0.0);
-        let mut dy = 0;
-        while dy < 5 {
-            let yy = y.i64().plus((dy.i64().minus(2)).times(step.i64()));
-            if yy >= 0 && yy < h.i64() {
-                atrous_line(cur, nrm, alb, w, x, n, yy.usize(), step, rl(kernel[dy]), &c, &mut sum, &mut ws);
-            }
-            dy += 1;
-        }
-        let (sx, sy, sz, wa) = (sum[0].to_array(), sum[1].to_array(), sum[2].to_array(), ws.to_array());
-        let mut j = 0;
-        while j < n {
-            let ws = rl(wa[j]);
-            out.push(if ws > rl(1e-12) { v3(rl(sx[j]), rl(sy[j]), rl(sz[j])).mul(1.0 / ws) } else { (*cur.at(ci[j])) });
-            j += 1;
-        }
-        x = x.plus(4);
-    }
-    out
-}
-
-
-/// Runs f on every row 0..h, each thread taking the next row not yet started (so a slow or
-/// descheduled thread holds up no one); returns the rows in order. One non-generic helper keeps
-/// the binary small.
-#[inline(never)]
-fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync + Unconditional)) -> Vec<Vec<V3>> {
+fn par_rows(h: usize, n: usize, threads: usize, f: &(dyn Fn(usize) -> Rows + Sync + Unconditional)) -> Rows {
     let next = AtomicUsize::new(0);
     let nr = &next;
-    // Each row comes back with its number appended as one more element.
-    let mut parts: Vec<Vec<Vec<V3>>> = std::thread::scope(|scope| {
+    let mut parts: Vec<Vec<(usize, Rows)>> = std::thread::scope(|scope| {
         let mut hs = Vec::new();
         let mut t = 0;
         while t < threads {
-            hs.push(scope.spawn(move || {
-                let mut rows = Vec::new();
+            hs.put(scope.spawn(move || {
+                let mut done = Vec::new();
                 loop {
-                    let y = nr.fetch_add(1, Ordering::Relaxed);
+                    let y = nr.fetch_add(n, Ordering::Relaxed);
                     if y >= h {
                         break;
                     }
-                    let mut r = f(y);
-                    r.push(V3::splat(rl(y.f64_in())));
-                    rows.push(r);
+                    done.put((y, f(y)));
                 }
-                rows
+                done
             }));
             t = t.plus(1);
         }
         hs.into_iter().map(|hd| hd.join()).collect()
     });
-    // Each thread's rows come in increasing order: merge them.
-    let mut out: Vec<Vec<V3>> = Vec::with_capacity(h);
-    let mut cur = vec![0usize; threads];
-    let mut y = 0;
-    while y < h {
-        let mut t = 0;
-        while t < threads {
-            let k = (*cur.at(t));
-            let p = parts.at_mut(t);
-            if k < p.len() {
-                let r = p.at_mut(k);
-                if let Some(tag) = r.last() {
-                    if tag.x.to_usize_in() == y {
-                        r.pop();
-                        out.push(std::mem::take(r));
-                        (*cur.at_mut(t)) = k.plus(1);
-                        break;
-                    }
-                }
-            }
-            t = t.plus(1);
+    let mut out: Rows = vec![Vec::new(); h];
+    for (y, rows) in parts.iter_mut().flatten() {
+        let mut k = *y;
+        for r in rows.iter_mut() {
+            (*out.at_mut(k)) = std::mem::take(r);
+            k = k.plus(1);
         }
-        y += 1;
     }
     out
 }

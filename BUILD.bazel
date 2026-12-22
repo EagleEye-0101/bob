@@ -19,7 +19,6 @@ rattle_binary(
     srcs = SOURCES,
     o3 = True,
     proved = False,
-    whole_program = True,
     deps = [
         "//kernel",
         "@rattle//library/std",

@@ -1,0 +1,9 @@
+# handmade case: bisect; offset along a unit normal, both sides of an oblique cut, a hole and two separate caps
+# check: all *
+p = box(1) | bisect((0,0,1),0.1)
+q = box(1) | bisect(normal=(0,0,2),offset=0.1,clear_inner=true)
+a = box(1,2,3) | bisect((1,-2,3),0.25)
+b = box(1,2,3) | bisect((1,-2,3),0.25,true)
+bore = pipe(1,0.4,2,segs=20) | bisect()
+pair = box(1,at=[(-1,0,0),(1,0,0)]) | bisect((0,1,1))
+whole = box(1) | bisect(offset=0.5)

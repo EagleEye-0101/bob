@@ -42,6 +42,13 @@ required. Details: [tools/mcp/README.md](../tools/mcp/README.md).
 Codex and other shell agents can run `bob` directly. After install, `bob spec` is the language
 and `bob eval --json scene.pipe` is the check.
 
+## Can I watch the model change while I or my agent edit the script?
+
+Yes, on any system: `bob-live scene.pipe` opens it in 3D in a live window and updates it on every
+save, with script errors shown over the last good model. `bob-live scene.pipe --lan` also prints a
+link and a QR code for a phone or tablet on the same network. Agents can open it with the MCP tool
+`live_preview`. Details: [tools/live/README.md](../tools/live/README.md).
+
 ## Can Bob make video and animation?
 
 Yes. `render(frames=48, fps=24)` reruns the script for every frame with `t` (seconds), `frame`,
@@ -52,19 +59,56 @@ Yes. `render(frames=48, fps=24)` reruns the script for every frame with `t` (sec
 - `--render clip.gif` writes a looping GIF
 - `--render clip.y4m` writes a Y4M video (`ffmpeg -i clip.y4m clip.mp4`)
 
-`--out` still exports frame 0. Each frame is a full render; try `--preview --frames 4` first.
+`keys()` gives values between keyframes, `follow()` moves a part or a camera along a path, and
+`render(shutter=0.5)` adds motion blur. A GLB has the whole clip: the parts that move, turn or scale,
+those bound to a skeleton (see the next question) and the camera. A part whose shape changes in
+another way is a still in it. STL, OBJ and 3MF have frame 0. Each frame is a full render; try `--preview --frames 4` first.
 `bob spec anim` is the short reference. [examples/animation.pipe](../examples/animation.pipe)
 swings a pendulum while the camera circles.
 
 ## Does Bob have rigging and joints?
 
-`group("arm/hand", ["hand"], pivot=(x,y,z))` names a hierarchy and puts each group's origin on a
-joint. A `--scene` GLB then has parent nodes (`hero` > `spine` > `shoulder_l` > `elbow_l`) so an
-arm turns at the shoulder in Blender or three.js. [examples/character.pipe](../examples/character.pipe)
-is built that way: one part per bone, groups nested on the joints.
+Yes. `skeleton("biped"|"bird"|"quadruped", size)`, or your own list of bones, `pose()` turns the
+bones, `reach()` puts a foot or a hand at a point, and `part | bind(pose)` bends a one-piece body with
+automatic weights. `cycle()` has ready-made motions (walk, run, idle, jump, turn, wave, attack, and
+flap and glide for the bird), and `jiggle()` lets hair, ears, tails and straps swing after the body.
+A GLB then has the skin and the clip. `bob spec rig` is the reference;
+[bird_flight.pipe](../examples/bird_flight.pipe) and
+[walk_cycle.pipe](../examples/walk_cycle.pipe) are complete examples.
 
-Bob has named hierarchies and joint pivots. It has no skeletons, armatures, skin weights or
-skinned deformation. Turning a node moves that node's parts as rigid pieces.
+## Can I use the characters in a game?
+
+Yes. `clips("idle", "walk", "jump")` puts several named clips on one skeleton in one GLB;
+[game_character.pipe](../examples/game_character.pipe) has six. The clips stay on the spot, and Bob
+prints the speed in metres a second at which the feet do not slide. The model is in metres, faces +Z,
+stands with its feet at the origin and rests in the pose it was modelled in. Every vertex has at most
+four weights that add to 1.
+
+- `skeleton(..., names="humanoid")` names the bones as Unity's humanoid, Godot's humanoid profile and
+  VRM do; `"mixamo"` and `"unreal"` use the names of those.
+
+  | Bob | humanoid | mixamo (after `mixamorig:`) | unreal |
+  |---|---|---|---|
+  | hips, spine, chest | Hips, Spine, Chest | Hips, Spine, Spine1 | pelvis, spine_01, spine_02 |
+  | neck, head | Neck, Head | Neck, Head | neck_01, head |
+  | shoulder_l, arm_l | LeftShoulder, LeftUpperArm | LeftShoulder, LeftArm | clavicle_l, upperarm_l |
+  | forearm_l, hand_l | LeftLowerArm, LeftHand | LeftForeArm, LeftHand | lowerarm_l, hand_l |
+  | thigh_l, shin_l | LeftUpperLeg, LeftLowerLeg | LeftUpLeg, LeftLeg | thigh_l, calf_l |
+  | foot_l, toes_l | LeftFoot, LeftToes | LeftFoot, LeftToeBase | foot_l, ball_l |
+
+- `root=true` adds a bone on the ground for root motion, which `cycle(..., travel=true)` moves.
+- A bone marked `"socket"` moves no vertex: attach a weapon or a bag to it.
+- Between every two bones is a helper bone (`NAME_half`) that keeps elbows and knees from
+  collapsing. The clips move it. A clip from another program does not, so joints bend less smoothly then.
+- Tested in three.js and in Godot 4.5, where a name that ends in `_loop` makes a clip repeat. Not
+  tested in Unity or Unreal, which need a glTF importer.
+
+For parts that you want to turn yourself in another program, `group("arm/hand", ["hand"],
+pivot=(x,y,z))` names a hierarchy and puts each group's origin on a joint. A `--scene` GLB then has
+parent nodes (`hero` > `spine` > `shoulder_l` > `elbow_l`).
+[examples/character.pipe](../examples/character.pipe) is built that way, one part per bone.
+`part | pivot((x, y, z))` puts one part's node origin on a hinge without moving it in the scene;
+`pivot("origin"|"center"|"base")` sets the default for ungrouped parts.
 
 ## Can Bob make organic shapes, characters, and faces?
 
@@ -101,16 +145,19 @@ The release program is a 64-bit Linux binary. Its compiler targets x86-64 Linux.
 
 ## What are the system requirements?
 
-- One static Linux x86-64 binary, 1,105,600 bytes, no shared libraries and no extra data files.
+- One static Linux x86-64 binary, 1,216,672 bytes, no shared libraries and no extra data files.
 - Modeling is light. On Bob's published benchmark set (4-core machine) peak memory
-  was 1.88 MB on average, and 1.1–4.7 MB per part.
+  was 1.99 MB on average, and 1.3 to 6.2 MB per part.
 - The release renderer is a CPU path tracer. It uses every core by default (`render(threads=)`
   overrides that, up to 256). A 1280×720 still takes from a few seconds to a couple of minutes,
-  depending on the scene and the machine. Image size is at most 8,192×4,096 pixels in all.
-- The repo does not publish a minimum RAM or OS version. Modeling fits on a small Linux machine;
-  a large render needs RAM for the image, the BVH and the mesh.
-- macOS and Windows need Docker or WSL as above. The MCP server needs Python 3.8 or newer
-  (standard library only).
+  depending on the scene and the machine. For Full HD, use
+  `bob render --out f.png --size 1920x1080 scene.pipe`; for 4K, `--size 3840x2160` or
+  `render(size=(3840,2160))` in the script. Image size is at most 8,192×4,096 pixels in all.
+- The Linux release binary does not publish a minimum RAM or OS version. Modeling fits on a small
+  Linux machine; a large render needs RAM for the image, the BVH and the mesh. The experimental
+  Metal build above needs macOS 13 or later.
+- The release binary on macOS and Windows runs through Docker or WSL as above; the native Apple
+  Silicon builds do not. The MCP server needs Python 3.8 or newer (standard library only).
 
 ## How do triangle count and level of detail work?
 
@@ -120,7 +167,8 @@ to `segs=32`; `tube` defaults to 12; `loft` to 24. Spheres and tori also take `r
 
 `smooth(angle=35)` changes shading: edges sharper than `angle` stay creased. It does not add
 triangles. `flat()` turns smoothing off. `subsurf(levels)` is the operation that densifies a
-mesh; each level quadruples the faces. `icosphere(r, subdiv)` does the same for a sphere.
+mesh; each level turns every face into one quad per corner (4 per face on a quad mesh).
+`icosphere(r, subdiv)` does the same for a sphere.
 
 `bob eval --json` reports `faces` (polygon count) for every part. `--full` adds `verts`, `tris`
 and `surface_area`. The text report prints `V=` (vertices) and `F=` (faces). `bob inspect` on an
@@ -142,26 +190,34 @@ Bob's work in Blender, export GLB (File > Import > glTF) or use
 
 ## Which export formats does Bob write? What is missing?
 
-`--out file.glb`, `--out file.stl` and `--out file.obj`. GLB carries PBR materials; a `--scene`
-GLB also carries lights and the camera. STL is for 3D printing. OBJ is the plain mesh.
+`--out file.glb`, `--out file.stl`, `--out file.obj` and `--out file.3mf`. GLB carries PBR materials, the
+lights and the camera; `--scene` only makes it carry every part instead of the last. STL is for
+3D printing. OBJ is the plain mesh. 3MF is for 3D printing too: it keeps each part's name and base
+colour, and its size in millimetres, converted from `units()` (metres unless the script says
+otherwise). Every part in it must be watertight.
 
-`--out` writes the last part. `--scene` writes every part.
+`--out` writes the last part, or, when parts are bound to a skeleton, all of the bound parts, in any
+format, and a warning names the parts it left out. `--scene` writes every part.
 
-Bob does not write FBX, STEP or 3MF, and it does not write UV maps. Photo textures are
-projected in world space, so Bob's own renders need no UVs; other tools get the base colour
-unless you rebuild the shaders with the Blender add-on.
+An OBJ with UVs keeps them, through cuts, joins and poses and into the GLB. On any other mesh Bob
+lays photo textures on from six sides, so its own renders need no UVs; `tools/glb_uv.py` adds
+matching UVs to a GLB, and the Blender add-on rebuilds the shaders.
 
 ## How do I check manifold or watertight meshes and geometry quality?
 
 Every `bob eval` already checks each part. The text line looks like:
 
 ```
-- plate: V=136 F=196 WT=ok NM=0 B=0 g=1 vol=2.886 bbox=[-2.00,-1.00,-0.20]..[2.00,1.00,0.20]
+- plate: F=196 WT=ok g=1 vol=2.886 bbox=[-2,-1,-0.2]..[2,1,0.2]
 ```
 
 - `WT=ok` means watertight (closed). `WT=NO` means a leak.
-- `NM` is non-manifold edges, `B` is boundary (open) edges.
-- `g` is genus: holes through the solid (a mug handle is 1).
+- A leaky part adds `NM` (non-manifold edges), `B` (boundary, open edges) and `open_at`, a point on the
+  first of them.
+- `pieces` is there when a part is not in one piece, and `g` (genus) when it has holes through it (a mug
+  handle is 1).
+- Three or more numbered parts with the same checks are one line: `leaf_0..93`. It ends in
+  `sizes vary` when they are not mere copies: turned, or other parts.
 - `vol` and `bbox` are volume and size.
 
 `--json` always includes `watertight`, `volume` and the bounding box. A leaky part also gets
@@ -187,22 +243,9 @@ cap  = cyl(0.4, 0.2, z0=1) | mat("gold")
 
 Then `--scene --out scene.glb` writes both. `join()` also keeps the first mesh's material.
 
-## What is missing compared with Blender?
+## How does Bob work with Blender?
 
-Bob models, lights, path-traces and exports from a script. It is not a replacement for
-Blender's editor. From the README Limits, and from the language:
-
-- The release binary renders on the CPU. Experimental GPU builds cover a subset of scenes:
-  [Metal on Apple Silicon](../tools/metal/README.md) and
-  [CUDA/OptiX](../tools/optix/README.md).
-- Linux binary; macOS and Windows use Docker or WSL. Apple Silicon Rosetta is wrong for Bob.
-- Not all of Sculta: no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect` or a separate `pivot`
-  operation (`group()` takes `pivot=`).
-- Import is OBJ and STL. GLB, 3MF and STEP import are not implemented.
-- One material per part.
-- The denoiser is simple and can blotch fine surface variation; OIDN in Blender is likely
-  better for final frames.
-- No UV unwrap, no FBX/STEP/3MF export, no skeleton or skin weights, no interactive viewport.
-
-Open Bob's GLB in Blender when you need those tools. The add-on rebuilds Bob's procedural
-shaders, camera, lights, sky and ground.
+Bob models, lights, animates, path-traces and exports from a script that an agent writes. To edit
+by hand, open Bob's GLB in Blender: the add-on rebuilds Bob's procedural shaders, camera, lights,
+sky and ground. What Bob runs on, reads and writes is under
+[Compatibility](../README.md#compatibility).

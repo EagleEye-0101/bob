@@ -18,15 +18,6 @@ inline float fresnel_dielectric(float cos_i, float eta) {
     return 0.5f * (rs * rs + rp * rp);
 }
 
-// Draw a microfacet normal for rough dielectric transmission. Keeping sin and
-// cos unnormalized until the last step preserves very small angular deviations.
-inline float3 ggx_sample_h(float3 n, float a, float r1, float r2) {
-    float3 t, b;
-    onb(n, t, b);
-    float phi = 2.0f * PI * r1;
-    return unit((a * sqrt(r2)) * (t * cos(phi) + b * sin(phi)) + n * sqrt(max(1.0f - r2, 0.0f)));
-}
-
 inline float bsdf_pow5(float x) {
     float s = x * x;
     return s * s * x;
@@ -63,11 +54,13 @@ inline float3 fresnel_metal(float c, float3 reflectivity, float3 g) {
     return 0.5f * rs * (1.0f + (t3 - t4) / max(t3 + t4, 1e-30f));
 }
 
-inline void brush_frame(float3 n, thread float3 &t, thread float3 &b) {
+inline void brush_frame(float3 n, float2 bt, thread float3 &t, thread float3 &b) {
     float3 c = float3(-n.y, n.x, 0.0f);
     c.x += 0.3f * max(1.0f - length(c) * 5.0f, 0.0f);
+    float3 projected = float3(bt, 0.0f) - n * dot(bt, n.xy);
+    if (dot(projected, projected) > 1e-18f) c = projected;
     c -= n * dot(c, n);
-    if (dot(c, c) < 1e-16f) {
+    if (dot(c, c) < 1e-18f) {
         onb(n, t, b);
         return;
     }
@@ -77,10 +70,10 @@ inline void brush_frame(float3 n, thread float3 &t, thread float3 &b) {
 
 // D(h), G1(v) for a brushed surface. The two roughnesses are measured
 // across and along the grooves respectively.
-inline float2 aniso_dg(float3 n, float3 h, float3 v, float a, float asp) {
+inline float2 aniso_dg(float3 n, float3 h, float3 v, float a, thread const Mat &m) {
     float3 t, b;
-    brush_frame(n, t, b);
-    float ax = min(a / asp, 1.0f), ay = a * asp;
+    brush_frame(n, m.bt, t, b);
+    float ax = min(a / m.asp, 1.0f), ay = a * m.asp;
     float3 hh = float3(dot(h, t) / ax, dot(h, b) / ay, dot(n, h));
     float k = dot(hh, hh);
     float3 vv = float3(dot(v, t) * ax, dot(v, b) * ay, max(dot(n, v), 0.0f));
@@ -95,17 +88,17 @@ inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
     float3 h = unit(wo + wi);
     float vh = saturate(dot(wo, h));
     float a = m.rough * m.rough;
-    float3 f0 = mix(float3(0.04f), m.base, m.metallic);
+    float3 f0 = mix(float3(m.f0), m.base, m.metallic);
     float fw = bsdf_pow5(1.0f - vh), fc = 0.04f + 0.96f * fw;
-    float3 f = mix(f0, float3(1.0f), fw);
+    float3 f = mix(f0, float3(min(50.0f * max3(f0) + m.metallic, 1.0f)), fw);
     if (m.metallic > 0.0f && max3(m.edge) > 0.0f) {
-        f = mix(float3(fc), fresnel_metal(vh, m.base, m.edge), m.metallic);
+        f = mix(float3(mix(m.f0, 1.0f, fw)), fresnel_metal(vh, m.base, m.edge), m.metallic);
     }
 
     float dg;
     if (m.asp < 1.0f) {
-        float2 dg0 = aniso_dg(n, h, wo, a, m.asp);
-        dg = dg0.x * dg0.y * aniso_dg(n, h, wi, a, m.asp).y;
+        float2 dg0 = aniso_dg(n, h, wo, a, m);
+        dg = dg0.x * dg0.y * aniso_dg(n, h, wi, a, m).y;
     } else {
         dg = ggx_d(n, h, a) * smith_g1(nl, a) * smith_g1(nv, a);
     }
@@ -120,7 +113,10 @@ inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
         spec *= 1.0f + f0 * (1.0f / e - 1.0f);
     }
     float3 kd = (1.0f - f) * (1.0f - m.metallic);
-    float3 diff = m.base * (kd + fw * m.sheen) / PI;
+    // Fuzz: Estevez and Kulla's distribution, alpha 0.5.
+    float nh = saturate(dot(n, h));
+    float fuzz = 0.45f * m.sheen * (1.0f - nh * nh) / (nl + nv - nl * nv);
+    float3 diff = (m.base * kd + mix(m.base, float3(1.0f), 0.1f) * fuzz) / PI;
     float3 result = (diff + spec) * nl;
     if (m.clearcoat > 0.0f) {
         float ac = m.cc_a;
@@ -133,7 +129,7 @@ inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
 // Diffuse, specular and clearcoat sampling probabilities.
 inline float3 lobe_probs(thread const Mat &m, float nv) {
     if (m.lam) return float3(1.0f, 0.0f, 0.0f);
-    float f0 = lum(mix(float3(0.04f), m.base, m.metallic));
+    float f0 = lum(mix(float3(m.f0), m.base, m.metallic));
     float fw = bsdf_pow5(1.0f - saturate(nv));
     float ws = f0 + (1.0f - f0) * fw;
     float wd = (1.0f - m.metallic) * lum(m.base);
@@ -153,7 +149,7 @@ inline float pdf_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi, flo
     float nv = max(dot(n, wo), 1e-6f);
     float dg;
     if (m.asp < 1.0f) {
-        float2 pair = aniso_dg(n, h, wo, a, m.asp);
+        float2 pair = aniso_dg(n, h, wo, a, m);
         dg = pair.x * pair.y;
     } else {
         dg = ggx_d(n, h, a) * smith_g1(nv, a);
@@ -163,19 +159,9 @@ inline float pdf_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi, flo
     return lp.x * nl / PI + p / (4.0f * nv);
 }
 
-// Heitz 2018. Sample visible GGX normals in stretched view space and reflect
-// the incoming ray, using the same brush frame as the density evaluation.
-inline float3 sample_specular(thread const Mat &m, float3 n, float3 wo, bool coat, float u1, float u2) {
-    float3 t, b;
-    float ax = coat ? m.cc_a : m.rough * m.rough;
-    float ay = ax;
-    if (!coat && m.asp < 1.0f) {
-        brush_frame(n, t, b);
-        ax = min(ax / m.asp, 1.0f);
-        ay *= m.asp;
-    } else {
-        onb(n, t, b);
-    }
+// Sample the GGX distribution of visible normals in stretched view space (Heitz 2018).
+inline float3 ggx_sample_vndf(float3 n, float3 t, float3 b, float3 wo,
+                              float ax, float ay, float u1, float u2) {
     float3 vh = unit(float3(ax * dot(wo, t), ay * dot(wo, b), max(dot(n, wo), 1e-6f)));
     float l2 = dot(vh.xy, vh.xy);
     float3 t1 = l2 > 0.0f ? float3(-vh.y, vh.x, 0.0f) * rsqrt(l2) : float3(1.0f, 0.0f, 0.0f);
@@ -185,7 +171,28 @@ inline float3 sample_specular(thread const Mat &m, float3 n, float3 wo, bool coa
     float s = 0.5f * (1.0f + vh.z);
     float p2 = mix(sqrt(max(1.0f - p1 * p1, 0.0f)), r * sin(phi), s);
     float3 nh = t1 * p1 + t2 * p2 + vh * sqrt(max(1.0f - p1 * p1 - p2 * p2, 0.0f));
-    float3 h = unit(t * (ax * nh.x) + b * (ay * nh.y) + n * max(nh.z, 0.0f));
+    return unit(t * (ax * nh.x) + b * (ay * nh.y) + n * max(nh.z, 0.0f));
+}
+
+inline float3 dielectric_normal(float3 n, float3 wo, float a, thread Rng &rng) {
+    float3 t, b;
+    onb(n, t, b);
+    float2 u = rng.pair();
+    return ggx_sample_vndf(n, t, b, wo, a, a, u.x, u.y);
+}
+
+inline float3 sample_specular(thread const Mat &m, float3 n, float3 wo, bool coat, float u1, float u2) {
+    float3 t, b;
+    float ax = coat ? m.cc_a : m.rough * m.rough;
+    float ay = ax;
+    if (!coat && m.asp < 1.0f) {
+        brush_frame(n, m.bt, t, b);
+        ax = min(ax / m.asp, 1.0f);
+        ay *= m.asp;
+    } else {
+        onb(n, t, b);
+    }
+    float3 h = ggx_sample_vndf(n, t, b, wo, ax, ay, u1, u2);
     return unit(h * (2.0f * dot(wo, h)) - wo);
 }
 

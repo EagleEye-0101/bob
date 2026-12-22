@@ -511,7 +511,7 @@ def machine():
     return {
         "cpu": cpu, "cores": os.cpu_count(), "mem": mem, "kernel": platform.release(),
         "python": platform.python_version(), "loadavg_start": os.getloadavg(),
-        "bob_version": subprocess.run([BOB, "version"], capture_output=True, text=True).stdout.strip(),
+        "bob_version": subprocess.run([BOB, "version"], capture_output=True, text=True).stdout.split("\n")[0].strip(),
         "bob_sha256": sha256(BOB),
         "sculta_version": subprocess.run([SCULTA, "version"], capture_output=True, text=True).stdout.strip(),
         "sculta_sha256": sha256(SCULTA),

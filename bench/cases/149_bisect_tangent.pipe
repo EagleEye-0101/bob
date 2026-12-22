@@ -1,0 +1,3 @@
+# handmade case: bisect_tangent; the bore would touch the inside of the cap along a line
+# check: error eval
+p = pipe(1,0.4,2,segs=20) | bisect((1,0,0),0.4)

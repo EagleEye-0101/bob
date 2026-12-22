@@ -1,95 +1,132 @@
-// Port of Bob's variance-guided à trous filter. The two scratch buffers hold
-// irradiance (RGB) and its local standard error (A) between passes.
+// Port of Bob's non-local means filter (denoise in src/render.rt). A pixel is averaged with those
+// around that differ from it by no more than their noise explains. Two images are filtered the
+// same way: the albedo, then the light, which is the colour over the filtered albedo plus 0.2.
+// Both hold values (RGB) and their variance (A); `guides` holds the variances of the albedo (X)
+// and the normal (Y), and how many times the light's variance its second and last passes allow (Z).
+inline float3 pixel_variances(const device Output &p) {
+    float inv = p.albedo.w;
+    if (p.normal.w <= 1.0f) return 0.0f;
+    float3 c = p.color.xyz * inv, a = p.albedo.xyz * inv, n = p.normal.xyz * inv;
+    return max(p.squares.xyz * inv - float3(dot(c,c), dot(a,a), dot(n,n)), 0.0f) * inv;
+}
+
 kernel void denoise_prepare(constant Config &cfg [[buffer(0)]],
                             device const Output *pixels [[buffer(1)]],
-                            device float4 *dst [[buffer(2)]],
+                            device float4 *light [[buffer(2)]],
+                            device float4 *paint [[buffer(3)]],
+                            device float4 *guides [[buffer(4)]],
                             uint2 xy [[thread_position_in_grid]]) {
     const uint2 size = cfg.frame.xy;
     if (any(xy >= size)) return;
     const uint i = xy.y * size.x + xy.x;
-    const float inv = 1.0f / float(cfg.frame.z);
-    const float3 a = pixels[i].albedo.xyz * inv;
+    const float inv = pixels[i].albedo.w;
     float3 c = pixels[i].color.xyz * inv;
-    // A single sample has zero estimated variance. Reconstructing it by
-    // subtraction can instead leave a small positive rounding residual.
-    if (cfg.frame.z == 1u) {
-        dst[i] = float4(c / max(a, 0.01f), 0.0f);
-        return;
-    }
-    float neighborMax = 0.0f, varianceSum = 0.0f;
-    float centerLum = 0.0f, centerVariance = 0.0f;
+    float3 around = 0.0f, sum = 0.0f, mean = 0.0f;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             uint2 q = uint2(int2(xy) + int2(dx, dy));
             if (any(q >= size)) continue;
-            float4 moment = pixels[q.y * size.x + q.x].color * inv;
-            float l = lum(moment.xyz);
-            float variance = max(0.0f, moment.w - l * l) * inv;
-            varianceSum += variance;
-            if (dx == 0 && dy == 0) {
-                centerLum = l;
-                centerVariance = variance;
-            } else {
-                neighborMax = max(neighborMax, l);
-            }
+            uint j = q.y * size.x + q.x;
+            sum += pixel_variances(pixels[j]);
+            float3 u = pixels[j].color.xyz * pixels[j].albedo.w;
+            mean += u;
+            if (dx != 0 || dy != 0) around = max(around, u);
         }
     }
+    float3 own = pixel_variances(pixels[i]);
 
     // Reject isolated, high-variance fireflies while retaining stable glints.
-    float limit = 2.0f * neighborMax + 0.02f;
-    if (centerLum > limit && 2.0f * sqrt(centerVariance) > centerLum)
-        c *= limit / centerLum;
+    float3 limit = 2.0f * around + 0.02f;
+    float3 cut = select(c, limit, c > limit && 2.0f * sqrt(own.x) > c);
+    float s = lum(cut) / max(lum(c), 1e-30f);
+    // As on the CPU, divide by nine even at the border of the frame.
+    float3 v = max(own, sum / 9.0f);
+    light[i] = float4(cut, v.x * s * s);
+    paint[i] = float4(pixels[i].albedo.xyz * inv, v.y);
+    float share = sum.x / 9.0f;
+    share /= share + dot(mean,mean) / 81.0f + 1e-4f;
+    guides[i] = float4(v.yz, 1.0f + 2.5f * saturate((share - 0.07f) * 20.0f) / (1.0f + 20000.0f * (v.y + v.z)), 0.0f);
+}
 
-    // As on the CPU, divide by nine even where the window crosses an edge.
-    float sd = sqrt(varianceSum / 9.0f) / max(lum(a), 0.01f);
-    dst[i] = float4(c / max(a, 0.01f), sd);
+// Divides the light by the filtered albedo, or multiplies it back with coverage in the alpha lane.
+kernel void denoise_paint(constant Config &cfg [[buffer(0)]],
+                          device const Output *pixels [[buffer(1)]],
+                          device float4 *light [[buffer(2)]],
+                          device const float4 *paint [[buffer(3)]],
+                          constant uint &restore [[buffer(5)]],
+                          uint2 xy [[thread_position_in_grid]]) {
+    if (any(xy >= cfg.frame.xy)) return;
+    const uint i = xy.y * cfg.frame.x + xy.x;
+    float3 a = paint[i].xyz + 0.2f;
+    if (restore != 0u) {
+        light[i] = float4(light[i].xyz * a, pixels[i].normal.w);
+    } else {
+        float3 r = 1.0f / a;
+        light[i] = float4(light[i].xyz * r, light[i].w * dot(r,r) / 3.0f);
+    }
+}
+
+// Squared distance less the noise's share of it, over the noise.
+inline float apart(float3 p, float3 q, float vp, float vq, float k, float rel, float least) {
+    float3 e = p - q;
+    return (dot(e,e) - vp - min(vp,vq)) / (k * (vp + vq) + rel * (dot(p,p) + dot(q,q)) + least);
 }
 
 kernel void denoise_atrous(constant Config &cfg [[buffer(0)]],
                            device const Output *pixels [[buffer(1)]],
                            device const float4 *src [[buffer(2)]],
                            device float4 *dst [[buffer(3)]],
-                           constant uint &spacing [[buffer(4)]],
+                           device const float4 *guides [[buffer(4)]],
+                           constant uint &spacing [[buffer(5)]],
+                           constant uint &more [[buffer(6)]],
                            uint2 xy [[thread_position_in_grid]]) {
     const uint2 size = cfg.frame.xy;
     if (any(xy >= size)) return;
     const uint i = xy.y * size.x + xy.x;
-    const float inv = 1.0f / float(cfg.frame.z);
-    const float4 p = src[i];
-    const float3 pn = pixels[i].normal.xyz * inv;
-    const float3 pa = pixels[i].albedo.xyz * inv;
-    const float pl = lum(p.xyz);
-    const float invSigma = 1.0f / (4.0f * p.w + 0.02f * pl + 1e-4f);
+    const float inv = pixels[i].albedo.w;
+    const float allowed = more != 0u ? guides[i].z : 1.0f;
+    const float4 p = src[i] * float4(1.0f, 1.0f, 1.0f, allowed);
+    const float3 pa = pixels[i].albedo.xyz * inv, pn = pixels[i].normal.xyz * inv;
+    // Where colour is still mostly noise, surfaces count for less.
+    const float level = 1e-4f + dot(p.xyz,p.xyz);
+    const float strict = level / (level + 5.0f * p.w);
     const float taps[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
     float3 sum = 0.0f;
-    float weightSum = 0.0f;
-    for (int dy = -2; dy <= 2; ++dy) {
-        uint y = uint(int(xy.y) + dy * int(spacing));
-        if (y >= size.y) continue;
-        for (int dx = -2; dx <= 2; ++dx) {
-            uint x = uint(int(xy.x) + dx * int(spacing));
-            if (x >= size.x) continue;
-            uint j = y * size.x + x;
-            float3 q = src[j].xyz;
-            // Do not renormalize mean normals. Their length encodes agreement
-            // between samples and suppresses mixing across silhouettes.
-            float wn = max(dot(pn, pixels[j].normal.xyz * inv), 0.0f);
-            wn *= wn;
-            wn *= wn;
-            wn *= wn;
-            wn *= wn;
-            wn *= wn;
-            float3 da = pa - pixels[j].albedo.xyz * inv;
-            float dl = abs(pl - lum(q)) * invSigma;
-            float weight = taps[dx + 2] * taps[dy + 2] * wn
-                         * exp(-50.0f * dot(da, da) - dl);
-            sum += weight * q;
-            weightSum += weight;
+    float weightSum = 0.0f, variance = 0.0f;
+    for (int ty = -2; ty <= 2; ++ty) {
+        for (int tx = -2; tx <= 2; ++tx) {
+            const int2 shift = int2(tx, ty) * int(spacing);
+            const uint2 at = uint2(int2(xy) + shift);
+            if (any(at >= size)) continue;
+            const uint j = at.y * size.x + at.x;
+            // Mean colour distance of the 3x3 pixels around, inside the frame.
+            float d = 0.0f, count = 0.0f;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    uint2 a = uint2(int2(xy) + int2(dx, dy)), b = uint2(int2(a) + shift);
+                    if (any(a >= size) || any(b >= size)) continue;
+                    float4 u = src[a.y * size.x + a.x], v = src[b.y * size.x + b.x];
+                    if (more != 0u) {
+                        u.w *= guides[a.y * size.x + a.x].z;
+                        v.w *= guides[b.y * size.x + b.x].z;
+                    }
+                    d += apart(u.xyz, v.xyz, u.w, v.w, 0.5f, 2e-4f, 3e-6f);
+                    count += 1.0f;
+                }
+            }
+            const float invHits = pixels[j].albedo.w;
+            float s = max(apart(pa, pixels[j].albedo.xyz * invHits, guides[i].x, guides[j].x, 1.2f, 0.0f, 0.006f),
+                          apart(pn, pixels[j].normal.xyz * invHits, guides[i].y, guides[j].y, 1.2f, 0.0f, 0.036f));
+            float g = saturate(1.0f - 0.25f * max(s * strict, d / count));
+            g *= g;
+            g *= g * taps[tx + 2] * taps[ty + 2];
+            sum += g * src[j].xyz;
+            variance += g * g * src[j].w * (more != 0u ? guides[j].z : 1.0f);
+            weightSum += g;
         }
     }
-
-    float3 filtered = weightSum > 1e-12f ? sum / weightSum : p.xyz;
-    // The fourth pass restores albedo directly into the linear RGB output.
-    dst[i] = spacing == 8u ? float4(filtered * max(pa, 0.01f), 1.0f)
-                           : float4(filtered, p.w * 0.7f);
+    const float r = 1.0f / max(weightSum, 1e-30f);
+    // Neighbours averaged before share noise, so less of it goes than the weights say.
+    const float left = variance * r * r;
+    dst[i] = float4(sum * r, sqrt(left * sqrt(left * p.w)) / allowed);
 }

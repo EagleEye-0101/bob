@@ -1,4 +1,4 @@
-use super::{prepare_frame, render_image, write_frame, Interp, Opts, Scene};
+use super::{prepare_frame, render_frame, render_image, write_frame, Interp, Opts, Scene};
 use std::mem;
 use std::sync::mpsc::sync_channel;
 use std::thread;
@@ -14,11 +14,11 @@ pub(super) fn run(
     if o.renders.is_empty() {
         return Ok(String::new());
     }
-    if n == 1 || !o.metal {
+    // The moments of motion blur are added up on the CPU, one after the other.
+    if n == 1 || !o.metal || it.scene.render.shutter.0 > 0.0 {
         let mut stats = String::new();
         for k in 0..n {
-            prepare_frame(it, src, o, k, n, fps)?;
-            stats = write_frame(render_image(&it.scene, o)?, o, k, n, fps, written)?;
+            stats = render_frame(it, src, o, k, n, fps, written)?;
         }
         return Ok(stats);
     }
@@ -28,12 +28,13 @@ pub(super) fn run(
     thread::scope(|scope| {
         let (send_scene, scenes) = sync_channel(0);
         let (send_image, images) = sync_channel(0);
+        let mut held = it.held;
         let mut next = mem::replace(it, Interp::new());
         let last = &mut it.scene;
         let renderer = scope.spawn(move || -> Result<(), String> {
             for scene in scenes {
                 *last = scene?;
-                let image = render_image(last, o)?;
+                let image = render_image(last, o, &mut Vec::new(), 0, true, &mut held)?;
                 if send_image.send(image).is_err() {
                     break;
                 }
@@ -48,7 +49,7 @@ pub(super) fn run(
             Ok(stats)
         });
         for k in 0..n {
-            let scene = prepare_frame(&mut next, src, o, k, n, fps)
+            let scene = prepare_frame(&mut next, src, o, crate::math::rl(k as f64), n, fps, true)
                 .map(|_| mem::replace(&mut next.scene, Scene::new()));
             let failed = scene.is_err();
             if send_scene.send(scene).is_err() || failed {

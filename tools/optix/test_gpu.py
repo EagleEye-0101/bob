@@ -133,10 +133,7 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual((image.format, image.size), ("PNG", (160, 90)))
                 self.assertGreater(np.asarray(image).std(), 10)
 
-    @unittest.skipUnless(os.environ.get("BOB_TEST_OPTIX") == "1", "requires CUDA and OptiX")
-    def test_furnace_against_bob(self):
-        # The uniform world makes differences in exposure and light transport easy to see.
-        script = EXAMPLES / "furnace_test.pipe"
+    def render_pair(self, script):
         self.invoke(script=script, success=True)
         ref = self.out.with_name("reference.png")
         cwd = ref.parent.parent
@@ -152,10 +149,35 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(gpu.size, cpu.size)
             rgb = np.asarray(gpu.convert("RGB"), dtype=float)
             expected = np.asarray(cpu.convert("RGB"), dtype=float)
-            self.assertLess(np.abs(rgb - expected).mean(), 2)
-            self.assertAlmostEqual(
-                rgb[40:80, 60:100].mean(), expected[40:80, 60:100].mean(), delta=1
-            )
+        return rgb, expected
+
+    @unittest.skipUnless(os.environ.get("BOB_TEST_OPTIX") == "1", "requires CUDA and OptiX")
+    def test_furnace_against_bob(self):
+        # The uniform world makes differences in exposure and light transport easy to see.
+        rgb, expected = self.render_pair(EXAMPLES / "furnace_test.pipe")
+        self.assertLess(np.abs(rgb - expected).mean(), 2)
+        self.assertAlmostEqual(
+            rgb[40:80, 60:100].mean(), expected[40:80, 60:100].mean(), delta=1
+        )
+
+    @unittest.skipUnless(os.environ.get("BOB_TEST_OPTIX") == "1", "requires CUDA and OptiX")
+    def test_refraction_against_bob(self):
+        # Put either the panel or the camera inside the glass. Crossing both
+        # faces would cancel the two radiance factors and hide the error.
+        script = self.out.with_suffix(".pipe")
+        for eye, panel in ((4, 0), (0, -2)):
+            with self.subTest(eye=eye):
+                script.write_text(
+                    "glass=box(6,6,2) | mat(color=(1,1,1),transmission=1,roughness=0,ior=1.5)\n"
+                    f"panel=box(5,5,0.1,at=(0,0,{panel})) | mat(emissive=(1,1,1),emission=0.125)\n"
+                    "world(color=(0,0,0))\n"
+                    f"camera((0,0,{eye}),(0,0,-3),fov=12)\n"
+                    "render(ground=false,denoise=false,bounces=1,bloom=0,size=(48,32),spp=512,seed=41)",
+                    encoding="utf-8",
+                )
+                rgb, expected = self.render_pair(script)
+                self.assertGreater(expected.mean(), 0)
+                self.assertLess(np.abs(rgb - expected).mean(), 2)
 
     @unittest.skipUnless(os.environ.get("BOB_TEST_OPTIX") == "1", "requires CUDA and OptiX")
     def test_no_lights_and_extreme_exposure(self):

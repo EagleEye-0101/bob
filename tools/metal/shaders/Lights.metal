@@ -10,6 +10,16 @@ inline float sun_cap(const device Light &l) {
     return cap * (2.0f * PI) > 1e-9f ? cap : 0.0f;
 }
 
+// How bright an area light is at uv, each -1 to 1 across it, 1 on average. A softbox fades to its
+// edges, a window has bars as well.
+inline float light_shape(const device Light &l, float2 uv) {
+    if (l.shape.w == 0.0f) return 1.0f;
+    float2 f = 1.0f - uv*uv*uv*uv;
+    float k = 1.5625f * f.x * f.y;
+    if (l.shape.w == 1.0f) return k;
+    return min(abs(uv.x), abs(uv.y)) < 0.05f ? 0.05f*k : 1.13f*k;
+}
+
 inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng) {
     uint kind = uint(l.pos.w);
     if (kind == 3u) {
@@ -23,9 +33,9 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
         return {wi, 1e30f, l.color.xyz * l.color.w, pdf};
     }
     if (kind == 2u) {
-        float size = l.dir.w;
-        float u = (rng.f() - 0.5f) * size;
-        float v = (rng.f() - 0.5f) * size;
+        float width = l.dir.w, height = l.shape.z;
+        float u = (rng.f() - 0.5f) * width;
+        float v = (rng.f() - 0.5f) * height;
         float3 d = (l.pos.xyz - p) + l.tangent.xyz * u + l.bitangent.xyz * v;
         float dist2 = dot(d, d);
         if (dist2 < 1e-18f) return {};
@@ -33,8 +43,8 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
         float3 wi = d / dist;
         float cosine = -dot(wi, l.dir.xyz);
         if (cosine <= 1e-6f) return {};
-        float pdf = dist2 / (cosine * size * size);
-        return {wi, dist * (1.0f - 1e-6f) - 1e-6f, l.le.xyz / pdf, pdf};
+        float pdf = dist2 / (cosine * width * height);
+        return {wi, dist * (1.0f - 1e-6f) - 1e-6f, l.le.xyz * light_shape(l, 2.0f*float2(u/width, v/height)) / pdf, pdf};
     }
 
     // Only consume the two point-source samples when soft shadows are requested.
@@ -51,16 +61,17 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
     float intensity = l.color.w / (4.0f * PI * dist2);
     if (kind == 1u) {
         float ca = -dot(wi, l.dir.xyz);
-        if (ca <= l.cone.x) return {};
-        float s = saturate((ca - l.cone.x) / max(l.cone.y - l.cone.x, 1e-6f));
+        if (ca <= l.shape.x) return {};
+        float s = saturate((ca - l.shape.x) / max(l.shape.y - l.shape.x, 1e-6f));
         intensity *= s * s * (3.0f - 2.0f * s);
     }
     return {wi, dist - 1e-4f, l.color.xyz * intensity, 0.0f};
 }
 
 // For MIS when a BSDF ray hits a source, return the competing light PDF.
-// The radiance is in l.le.xyz and the caller handles camera visibility.
-inline float hit_light(const device Light &l, float3 o, float3 d, float tmax, float seg_t) {
+// The radiance is l.le.xyz times `shape`, and the caller handles camera visibility.
+inline float hit_light(const device Light &l, float3 o, float3 d, float tmax, float seg_t, thread float &shape) {
+    shape = 1.0f;
     uint kind = uint(l.pos.w);
     if (kind == 2u) {
         float dn = dot(d, l.dir.xyz);
@@ -69,11 +80,12 @@ inline float hit_light(const device Light &l, float3 o, float3 d, float tmax, fl
         float t = dot(toLight, l.dir.xyz) / dn;
         if (t <= 1e-6f || t >= tmax) return 0.0f;
         float3 q = d * t - toLight;
-        float size = l.dir.w;
-        if (abs(dot(q, l.tangent.xyz)) > 0.5f * size ||
-            abs(dot(q, l.bitangent.xyz)) > 0.5f * size) return 0.0f;
+        float width = l.dir.w, height = l.shape.z;
+        float2 uv = float2(dot(q, l.tangent.xyz) / width, dot(q, l.bitangent.xyz) / height) * 2.0f;
+        if (abs(uv.x) > 1.0f || abs(uv.y) > 1.0f) return 0.0f;
+        shape = light_shape(l, uv);
         float dist = t + seg_t;
-        return dist * dist / (-dn * size * size);
+        return dist * dist / (-dn * width * height);
     }
     if (kind == 3u && tmax >= 1e29f) {
         float cap = sun_cap(l);
@@ -111,7 +123,12 @@ inline float3 sky(constant World &w, float3 d) {
     }
     float3 c = z >= 0.0f ? mix(w.horizon.xyz, w.top.xyz, pow(z, 0.6f))
                          : mix(w.horizon.xyz, w.bottom.xyz, pow(-z, 0.4f));
-    return c * w.top.w + glow;
+    c = c * w.top.w + glow;
+    if (all(w.room.xyz == 0.0f)) return c;
+    // A room with its window toward `room`: light and cool there, dark and warm on the far side.
+    float t = 0.5f + 0.5f*dot(d, w.room.xyz);
+    float v = mat_noise(d*float3(2.5f, 2.5f, 5.0f) + 7.3f).w;
+    return c * mix(float3(0.12f, 0.09f, 0.07f), float3(2.2f, 2.15f, 2.1f), t*t*t) * (0.2f + 1.6f*v*v);
 }
 
 // Lat-long coordinates in texel units, horizontal seam wrapped. Using atan2

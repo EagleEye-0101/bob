@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include "cuda_device.h"
 
 int wmain(int argc, wchar_t **argv) {

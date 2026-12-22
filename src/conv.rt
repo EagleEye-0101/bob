@@ -197,6 +197,9 @@ pub trait Strict {
     fn modulo(self, other: Self) -> Self;
     /// `self / other`, which panics when `other` is 0.
     fn over(self, other: Self) -> Self;
+    /// One more, by a call. A loop with a call is not unrolled, which saves a kilobyte in many of the
+    /// loops that are not hot.
+    fn up(self) -> Self;
 }
 
 /// Shifts that panic when the count is past the width, as Rust's do in a debug build.
@@ -248,6 +251,10 @@ macro_rules! strict {
                     Some(v) => v,
                     None => overflow(),
                 }
+            }
+            #[inline(never)]
+            fn up(self) -> $T {
+                self.plus(1)
             }
         }
         impl Shift for $T {

@@ -1,6 +1,6 @@
 # Bob
 
-**A 3D modeling, lighting and rendering engine for AI agents.** One 1.11 MB file, no dependencies.
+**A 3D modeling, lighting and rendering engine for AI agents.** One 1.22 MB file, no dependencies.
 
 > **Bob is built for AI agents.** You tell your agent what you want; it writes a short Bob script,
 > reads the checks Bob sends back, fixes its own mistakes and hands you the model, picture or video.
@@ -10,13 +10,16 @@
 line](#how-to-use-it). If you want to support future work on Bob,
 [buy me a coffee](https://buymeacoffee.com/bndrw88). Setup and capability questions: [FAQ](docs/FAQ.md).
 
-- **Small:** one static binary of 1,105,600 bytes, no dependencies.
-- **Fast:** on Bob's 31-part benchmark set, up to 422x faster than Blender (194x on average) and
-  up to 2.7x faster than Sculta (1.9x on average) ([numbers and limits](#benchmarks)). Many cuts
+- **Small:** one static binary of 1,216,672 bytes, no dependencies.
+- **Fast:** on Bob's 31-part benchmark set, up to 430x faster than Blender (189x on average) and
+  up to 2.2x faster than Sculta (1.7x on average) ([numbers and limits](#benchmarks)). Many cuts
   on one big part stay fast: a 384x192 sphere with 268 overlapping crater cuts builds in about 2 s,
   every part watertight.
 - **Photoreal:** a CPU path tracer with HDRI and physical skies, real metals, glass, subsurface
-  scattering, photo textures, depth of field and lens effects.
+  scattering, photo textures, depth of field and lens effects. One line, `photo()`, puts the subject
+  in a room with window light and a camera lens.
+- **Moving characters:** skeletons, walk cycles, hair and straps that swing, and GLB files with
+  named clips for game engines.
 - **Made for agents:** the core language fits on one screen (`bob spec`, about 1,000 tokens), and
   every part comes back with compact checks an agent can read (closed solid, holes, volume, size,
   parts that almost touch), so it can see and fix its own mistakes. Errors give the line, the
@@ -58,20 +61,24 @@ That last one catches mistakes a person would only notice in the picture:
 
 ```
 warning: parts "mug" and "handle" almost touch (gap 0.0055); join them with add() or move one
-- mug: V=128 F=98 WT=ok NM=0 B=0 g=0 vol=0.167 bbox=[-0.40,-0.40,0.00]..[0.40,0.40,1.00]
-- handle: V=300 F=290 WT=ok NM=0 B=0 g=0 vol=0.005 bbox=[0.41,-0.05,0.20]..[0.64,0.05,0.80]
+- mug: F=98 WT=ok vol=0.167 bbox=[-0.4,-0.4,0]..[0.4,0.4,1]
+- handle: F=290 WT=ok vol=0.005 bbox=[0.41,-0.05,0.2]..[0.64,0.05,0.8]
 ```
 
 The agent reads that, attaches the handle, and runs it again:
 
 ```
-- mug: V=422 F=400 WT=ok NM=0 B=0 g=1 vol=0.172 bbox=[-0.40,-0.40,0.00]..[0.62,0.40,1.00]
+- mug: F=400 WT=ok g=1 vol=0.172 bbox=[-0.4,-0.4,0]..[0.62,0.4,1]
 ```
 
 One solid part with one hole through it (`g=1`, the handle loop). Then Bob renders the scene.
 
-**4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL or OBJ
-for Blender, a 3D printer, a game engine or a web page.
+**4. Get your files.** Pictures as PNG, animations as GIF or video, and models as GLB, STL, OBJ
+or 3MF for Blender, a 3D printer, a game engine or a web page.
+
+**See it live.** `bob-live scene.pipe` opens the scene in a live window on Windows, Linux and macOS
+and updates it on every save;
+`--lan` shows it on your phone too ([live preview](tools/live/README.md)).
 
 **5. Change it by asking.** "Make the mug blue and the handle thicker." The agent edits the script
 and Bob rebuilds it, usually in well under a second. To edit by hand, open the GLB in Blender; Bob's add-on
@@ -136,6 +143,11 @@ bob eval --json --out plate.glb --render plate.png plate.pipe
 bob spec        # the language; bob spec all for every topic
 ```
 
+`panel = box(1) | inset(top, 0.1, depth=-0.2)` recesses the top face with a 0.1-wide border.
+Each selected face gets its own border. Positive depth raises the inner face, and
+omitting depth leaves it flush. Select by normal with `top`, `bottom`, `left`, `right`,
+`front`, `back` or `sides`, or use `all`.
+
 More scenes are in [examples/](examples).
 
 </details>
@@ -152,23 +164,35 @@ More scenes are in [examples/](examples).
   fallback; a cut that touches a few faces of a large part redoes only those faces, and
   `cut([parts])` or `cut(part, at=[points])` subtracts overlapping tools correctly. Bevel, shell, solidify, subdivision surface, mirror, array and radial copies.
 - **Checks:** every part reports watertightness, non-manifold and boundary edges, shell count,
-  genus, volume, area and bounding box, and where a leak or a stray piece is, so an agent can see
-  its own mistakes and fix them.
+  genus, volume and bounding box, and where a leak or a stray piece is, so an agent can see
+  its own mistakes and fix them. `--full` adds vertex and triangle counts and surface area.
 - **Materials:** colours are sRGB, as in CSS: `(0.8, 0.1, 0.1)` or `"#cc2222"`. A Principled-style BSDF (metal, roughness, glass, clearcoat, sheen, emission) with
   energy-conserving rough metals, measured metal edge tints, brushed metal (straight, spun or
   sunburst), uneven gloss for smudges and prints (`rough_var=`) and subsurface scattering for
   porcelain, marble and wax. Water and rough glass conserve energy, let sunlight reach the floor
   beneath them and show ripples. Procedural shaders
   (wood and floor planks, marble, brick, noise, voronoi, water ripples, wear and dirt, and more)
-  and photo textures mapped onto any mesh with no UVs (`tools/totex.py` converts photos).
+  and photo textures, HDR or PNG: colour, roughness, normal and bump maps on a loaded OBJ by its own
+  UVs, through cuts, joins and poses and into the GLB, or boxed onto any mesh with none
+  (`tools/totex.py` converts photos).
+- **Photo look:** `photo()` sets a room with a window, a lens focused on the subject and film tone.
+  Wood grain follows each piece, copies differ a little, and edges are slightly rounded
+  ([breakfast_photo.pipe](examples/breakfast_photo.pipe)); `round=0`, `wear=0` and `vary=0` turn these off.
 - **Light and rendering:** point, spot, round or rectangular area and sun lights, rows of lights
   from one call (`light(at=[...])`), HDRI and physical skies. A path tracer
   with a BVH and denoiser on every core, depth of field, bloom, lens effects and AgX or ACES tone
-  mapping. `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
+  mapping. `--size 1920x1080` or `render(size=(3840,2160))`
+  sets the image size, up to 8192x4096 pixels in all.
+  `render(transparent=true)` writes an RGBA PNG for compositing: no ground or sky
   backdrop, while the sky still lights the model. Experimental GPU builds, [CUDA/OptiX](tools/optix/README.md) for NVIDIA cards on
   Windows and [Metal](tools/metal/README.md) for Apple Silicon, render a subset of scenes.
-- **Animation:** anything can move; Bob writes PNG frames, a looping GIF or a Y4M video
+- **Animation:** anything can move, with keyframes, paths and motion blur; Bob writes PNG frames, a
+  looping GIF, a Y4M video or an animated GLB
   ([below](#animation)).
+- **Characters:** skeletons for a person, a bird, a four-legged animal or your own, poses, feet that
+  stay planted, automatic skinning, ready-made motions (walk, run, idle, jump, wave, flap) and
+  hair, ears and straps that swing. The GLB has the skin and one or more named clips (`bob spec rig`,
+  [walk_cycle.pipe](examples/walk_cycle.pipe), [game_character.pipe](examples/game_character.pipe)).
 - **Export:** compact GLB with PBR materials, lights and camera (corners that share a position and
   normal share one vertex, 16-bit indices when the mesh fits, and photo-texture paths in the
   material extras), plus STL and OBJ. A scene with only a camera and lights still exports a valid GLB.
@@ -188,12 +212,19 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 ## Using Bob's files in other tools
 
 - **Blender, three.js, Unity, Unreal, Godot:** use GLB. It carries meshes, PBR materials, lights
-  and the camera. In Blender: File > Import > glTF.
-- **3D printing and slicers:** use STL.
+  and the camera. In Blender: File > Import > glTF. The GLB has no UVs (Bob boxes textures on in
+  world space); for an engine that needs them, `python3 tools/glb_uv.py in.glb out.glb` adds them
+  with the same box projection.
+- **3D printing and slicers:** use 3MF or STL. `bob eval --scene --out model.3mf part.pipe` keeps each
+  part's name and colour and writes millimetres, so set `units("mm")` (the default is metres). Every
+  part must be watertight. It holds no printer settings or bed layout. `bob inspect --json part.stl`
+  reports an STL's bounds, volume and watertightness (OBJ works too).
 - **Everything else:** OBJ.
 
-`--out` saves only the last part of a script, since earlier parts are usually build steps. Add
-`--scene` to save every part:
+For a small, reproducible STL-to-slicer check, see the [3D printing handoff](docs/3d-printing.md).
+
+`--out` saves only the last part of a script, since earlier parts are usually build steps. Parts bound
+to a skeleton are all saved together. Add `--scene` to save every part:
 
 ```sh
 bob eval --scene --out scene.glb scene.pipe
@@ -215,7 +246,8 @@ Procedural shaders (wood, marble, windows and so on) are computed inside Bob, so
 their base colour, with the shader's settings stored in the material's `extras`. Photo maps
 (`texture=`, `rough_tex=`, `bump_tex=`) are stored there too, by the path the script gave. For Blender,
 the add-on `tools/blender/bob_import.py` rebuilds those shaders and photo maps as editable node
-materials, including materials set through helpers like `def oak(m) = mat(m, ...)`, and sets up Bob's camera, lights, sky and ground. Install it with Edit > Preferences > Add-ons >
+materials, including materials set through helpers like `def oak(m) = mat(m, ...)`, can bake them
+to image maps, and sets up Bob's camera, lights, sky and ground. Install it with Edit > Preferences > Add-ons >
 Install, then use File > Import > Bob scene on a `--scene` GLB or a `.pipe`.
 You can also [save a packed `.blend` file in the background](tools/blender/README.md#save-an-editable-file)
 and set each part's origin to its centre or base.
@@ -226,18 +258,18 @@ and set each part's origin to its centre or base.
 mean over 31 parts; the chess pawn is left out because Blender's script for it uses no boolean, so
 it is not the same job. Every engine starts, builds the part and saves a GLB.
 
-| | Bob | Sculta 0.4.8 | Blender 4.0.2 |
+| | Bob | Sculta 0.4.8-dev | Blender 4.0.2 |
 |---|---|---|---|
-| Whole run (start, build, save GLB) | 3.43 ms | 6.40 ms (1.9x slower) | 666 ms (194x slower) |
-| Modeling step only | 1.21 ms | 2.66 ms (2.2x slower) | 30.4 ms (25x slower) |
-| Peak memory | 1.88 MB | 5.85 MB (3.1x more) | 220 MB (117x more) |
-| Cold start | 1.05 ms | 1.76 ms | 438 ms |
-| Program size | 1.11 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
+| Whole run (start, build, save GLB) | 3.82 ms | 6.59 ms (1.7x slower) | 720 ms (189x slower) |
+| Modeling step only | 1.30 ms | 2.68 ms (2.1x slower) | 33.5 ms (26x slower) |
+| Peak memory | 1.99 MB | 5.89 MB (3.0x more) | 219 MB (110x more) |
+| Cold start | 1.02 ms | 1.77 ms | 552 ms |
+| Program size | 1.22 MB | 4.06 MB | 149 MB, plus 467 MB of libraries |
 | Script size (words and symbols) | 70 | 70 (same script) | 719 with the bpy helpers it needs |
 | Closed solids | 32 of 32 | 32 of 32 | 32 of 32 |
 
-Bob is faster than Sculta on all 31 parts (1.2x to 2.7x) and faster than Blender on every part's
-whole run (67x to 422x). The machine is shared, so single-part ratios carry some noise. These are
+Bob is faster than Sculta on all 31 parts (1.2x to 2.2x) and faster than Blender on every part's
+whole run (62x to 430x). The machine is shared, so single-part ratios carry some noise. These are
 Bob's own test parts, small and quick to build, so Blender's startup time dominates its numbers.
 
 On a 400-point outline Bob bevels in about 0.02 s, a plate with four 64-sided holes and
@@ -249,26 +281,21 @@ To run them: `python3 bench/compare.py` checks and times every part against Scul
 `python3 bench/blender_bench.py` adds Blender, and `bench/tests.sh` runs the regression suite.
 Prerequisites are in [bench/README.md](bench/README.md).
 
-## Limits
+## Compatibility
 
-- **The release binary renders on the CPU.** A 1280x720 still takes from a few seconds to a
-  couple of minutes depending on the scene and machine. Two experimental GPU renderers can be
-  built separately and support a subset of scenes: [Metal on Apple Silicon](tools/metal/README.md)
-  and [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
-- **Linux binary:** Bob is a 64-bit Linux program. macOS and Windows run it through Docker or WSL.
-  On Apple Silicon, Rosetta emulation gives wrong bevels and hangs on cuts
-  ([#34](https://github.com/bndrwe/bob/issues/34)), so the installer uses QEMU; if you set up
-  Docker yourself, turn off "Use Rosetta" in Docker Desktop. `BOB_NATIVE=1` installs a native,
+- **Runs on:** 64-bit Linux, natively. macOS and Windows run it through Docker or WSL. On Apple
+  Silicon the installer uses QEMU; if you set up Docker yourself, turn off "Use Rosetta" in Docker
+  Desktop ([#34](https://github.com/bndrwe/bob/issues/34)). `BOB_NATIVE=1` installs a native,
   unproved build instead.
-- **Not all of Sculta:** no `nurbs`, `unwrap`, `remesh`, `decimate`, `bisect` or a separate `pivot`
-  operation yet (`group()` takes `pivot=`). On Sculta's own scripts, docs and tests, 659 of 719 give the same result in Bob (`bench/compat.py`).
-  Unknown options are errors, so a Sculta script using an option Bob lacks stops with a message.
-- **Import:** OBJ and STL meshes load with `load("file.obj")` (and `import()`), with
-  `yup=true` to rotate Y-up files; GLB/3MF/STEP import is not implemented yet.
-- **One material per part:** `a | add(b)` keeps `a`'s material and warns that `b`'s was lost;
-  keep differently coloured pieces as separate parts.
-- **Denoising:** Bob's denoiser is simple and can blotch fine surface variation such as
-  `rough_var` and `wear`; for final frames Blender's OIDN denoiser is likely better.
+- **Renders on:** the CPU, on every core. Experimental GPU builds cover a subset of scenes:
+  [Metal on Apple Silicon](tools/metal/README.md) and
+  [CUDA/OptiX on Windows with an NVIDIA card](tools/optix/README.md).
+- **Imports:** OBJ and STL, with `load("file.obj")` (`yup=true` turns Y-up files).
+- **Exports:** GLB, OBJ, STL and 3MF.
+- **Sculta scripts:** scripts that use only operations and options Bob has run unchanged. An
+  unknown option is an error that names it, never a silent change.
+- **Materials:** one per part. `a | add(b)` keeps `a`'s and warns; keep differently coloured
+  pieces as separate parts.
 
 ## Building
 

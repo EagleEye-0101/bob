@@ -16,7 +16,7 @@ struct Scene {
 struct Hit {
     float3 p, n, ng;
     float t;
-    uint mat;
+    uint mat, tri;
     bool front;
 };
 
@@ -35,13 +35,15 @@ inline float3 geometric_normal(const thread Scene &sc, uint tri) {
     return unit(cross(v[1].xyz - v[0].xyz, v[2].xyz - v[0].xyz));
 }
 
-inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thread Hit &s) {
+inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thread Hit &s,
+                    float minT = 1e-7f) {
     float floorT = floor_distance(*sc.cfg, o, d, maxT);
-    if (sc.cfg->counts.w > 0u && floorT > 1e-7f) {
+    if (floorT < minT) floorT = maxT;
+    if (sc.cfg->counts.w > 0u && floorT > minT) {
         intersector<triangle_data> isect;
         isect.assume_geometry_type(geometry_type::triangle);
         isect.force_opacity(forced_opacity::opaque);
-        auto h = isect.intersect(ray(o, d, 1e-7f, floorT), sc.geometry);
+        auto h = isect.intersect(ray(o, d, minT, floorT), sc.geometry);
         if (h.type != intersection_type::none) {
             uint tri = h.primitive_id;
             const device Attr &at = sc.attrs[tri];
@@ -50,6 +52,7 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
             float3 ng = geometric_normal(sc, tri);
             float3 n = unit(at.n0.xyz*bary.x + at.n1.xyz*bary.y + at.n2.xyz*bary.z);
             s.mat = as_type<uint>(at.n0.w);
+            s.tri = tri;
             uint edge = as_type<uint>(at.n1.w);
             if (edge != 0xffffffffu) {
                 float radius = sc.materials[s.mat].fx.x;
@@ -111,7 +114,9 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT)
         if (alpha >= 1.0f && tm <= 0.0f) return 0.0f;
         float c = dot(geometric_normal(sc, tri), d);
         float ior = max(1.0001f, m.pbr.w);
-        float fr = fresnel_dielectric(abs(c), c < 0.0f ? ior : 1.0f / ior);
+        // As on the CPU: leaving a medium with an absorption depth, Fresnel uses
+        // the angle outside, so the sun still reaches the bottom of a pond.
+        float fr = fresnel_dielectric(abs(c), (c < 0.0f || m.finish.w > 0.0f) ? ior : 1.0f / ior);
         float3 tint = 1.0f;
         if (m.finish.w > 0.0f) {
             if (c >= 0.0f) tint = pow(max(m.color.xyz, 1e-4f), float3(h.distance / m.finish.w));

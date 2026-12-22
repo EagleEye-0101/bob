@@ -7,6 +7,7 @@ and calls each one with real Bob scripts. Python standard library only.
 """
 
 import base64
+import hashlib
 import importlib.util
 import json
 import ntpath
@@ -19,6 +20,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import types
+import urllib.request
 import zlib
 from unittest.mock import patch
 
@@ -139,14 +143,14 @@ def test_protocol(c):
     check(c.request("ping")["result"].get("resultType") == "complete", "ping")
     r = c.request("tools/list")
     names = [t["name"] for t in r["result"]["tools"]]
-    check(names == ["spec", "eval", "render", "inspect"], "tools/list: %s" % names)
-    check(len(json.dumps(r["result"]["tools"])) < 2600, "tool schemas stay small (%d chars)" % len(json.dumps(r["result"]["tools"])))
+    check(names == ["spec", "eval", "render", "live_preview", "inspect"], "tools/list: %s" % names)
+    check(len(json.dumps(r["result"]["tools"])) < 2800, "tool schemas stay small (%d chars)" % len(json.dumps(r["result"]["tools"])))
     modern = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                         "io.modelcontextprotocol/clientCapabilities": {}}}
     r = c.request("server/discover", modern)
     check("2026-07-28" in r["result"]["supportedVersions"] and r["result"]["ttlMs"] > 0, "server/discover (2026-07-28)")
     r = c.request("tools/list", modern)
-    check(len(r["result"]["tools"]) == 4 and r["result"]["cacheScope"] == "public", "stateless tools/list")
+    check(len(r["result"]["tools"]) == 5 and r["result"]["cacheScope"] == "public", "stateless tools/list")
     r = c.request("tools/list", {"_meta": {"io.modelcontextprotocol/protocolVersion": "1999-01-01"}})
     check(r.get("error", {}).get("code") == -32022, "unsupported version gives -32022")
     check(c.request("nope/nope").get("error", {}).get("code") == -32601, "unknown method gives -32601")
@@ -155,6 +159,16 @@ def test_protocol(c):
     c.p.stdin.write(b"{not json\n")
     c.p.stdin.flush()
     check(c.q.get(timeout=10).get("error", {}).get("code") == -32700, "bad JSON gives -32700")
+    # A JSON-RPC batch is answered with one array, and notifications get no entry.
+    c.send([{"jsonrpc": "2.0", "id": 101, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 102, "method": "tools/list"}])
+    m = c.q.get(timeout=10)
+    check(isinstance(m, list) and sorted(x.get("id") for x in m) == [101, 102], "a batch is answered with one array")
+    c.send([])
+    check(c.q.get(timeout=10).get("error", {}).get("code") == -32600, "an empty batch is an invalid request")
+    c.send([{"jsonrpc": "2.0", "method": "notifications/initialized"}])
+    check("result" in c.request("ping"), "a notifications-only batch sends nothing")
 
 
 def test_tools(c, d):
@@ -171,8 +185,7 @@ def test_tools(c, d):
     r = c.call("eval", {"script": NEAR_MISS, "cwd": d})
     check(not r["result"]["isError"] and 'almost touch' in body(r), "eval: near-miss warning reaches the agent")
     r = c.call("eval", {"script": JOINED, "cwd": d})
-    rep = json.loads(body(r).splitlines()[-1])
-    check("almost touch" not in body(r) and rep["parts"]["cup"]["genus"] == 1, "eval: joined handle, no warning, genus 1")
+    check("almost touch" not in body(r) and re.search(r"^- cup: F=\d+ WT=ok g=1 vol=", body(r), re.M), "eval: joined handle, no warning, genus 1")
 
     r = c.call("eval", {"script": NEAR_MISS, "cwd": d, "out": ["out/mug.glb", "out/mug.stl"], "scene": True})
     check(os.path.isfile(os.path.join(d, "out", "mug.glb")) and os.path.isfile(os.path.join(d, "out", "mug.stl")),
@@ -183,6 +196,11 @@ def test_tools(c, d):
 
     r = c.call("inspect", {"path": "out/mug.stl", "cwd": d})
     check("WT=ok" in body(r) and not r["result"]["isError"], "inspect: " + body(r).splitlines()[0])
+    # A batch with a tool call waits for it before answering as one array.
+    c.send([{"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "spec", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 202, "method": "ping"}])
+    m = c.q.get(timeout=60)
+    check(isinstance(m, list) and sorted(x.get("id") for x in m) == [201, 202], "a batch waits for its tool call")
     r = c.call("inspect", {"path": "missing.stl", "cwd": d})
     check(r["result"]["isError"], "inspect: missing file is a tool error")
 
@@ -274,28 +292,75 @@ def test_batch(c, d):
           "batch: the files hint has no doubled dot")
 
 
-def test_timeout_and_cancel(d):
+def process_alive(pid):
+    if os.name == "nt":
+        r = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid], capture_output=True, text=True)
+        return str(pid) in r.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def wait_dead(pid, timeout=5.0):
+    deadline = time.time() + timeout
+    while process_alive(pid) and time.time() < deadline:
+        time.sleep(0.1)
+    return not process_alive(pid)
+
+
+def slow_bob(d, pidfile):
+    """A bob that records its process id and then hangs until it is stopped."""
+    helper = os.path.join(d, "slow_bob.py")
+    with open(helper, "w", encoding="utf-8") as f:
+        f.write("import os, sys, time\n"
+                "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+                "time.sleep(30)\n")
     if os.name == "nt":
         fake = os.path.join(d, "slowbob.cmd")
         with open(fake, "w", encoding="ascii") as f:
-            f.write('@"%s" -c "import time; time.sleep(30)"\r\n' % sys.executable)
+            f.write('@"%s" "%s" "%s"\r\n' % (sys.executable, helper, pidfile))
     else:
         fake = os.path.join(d, "slowbob")
-        with open(fake, "w") as f:
-            f.write("#!/bin/sh\nexec sleep 30\n")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\nexec "%s" "%s" "%s"\n' % (sys.executable, helper, pidfile))
         os.chmod(fake, 0o755)
-    c = Client({"BOB": fake, "BOB_MCP_TIMEOUT": "6"})
+    return fake
+
+
+def read_pid(pidfile, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with open(pidfile) as f:
+                return int(f.read())
+        except (OSError, ValueError):
+            time.sleep(0.05)
+    return None
+
+
+def test_timeout_and_cancel(d):
+    pidfile = os.path.join(d, "bob.pid")
+    c = Client({"BOB": slow_bob(d, pidfile), "BOB_MCP_TIMEOUT": "6"})
     notes = []
     r = c.request("tools/call", {"name": "eval", "_meta": {"progressToken": 7},
                                  "arguments": {"script": "x = box(1,1,1)", "cwd": d}}, timeout=30, notes=notes)
     check(r["result"]["isError"] and "did not finish" in body(r), "timeout stops bob and says so")
     check([n["params"]["progressToken"] for n in notes] == [7], "progress notification while bob runs")
+    pid = read_pid(pidfile)
+    check(pid is not None and wait_dead(pid), "timeout kills the bob process")
+    os.unlink(pidfile)
     c.next_id += 1
     c.send({"jsonrpc": "2.0", "id": c.next_id, "method": "tools/call",
             "params": {"name": "eval", "arguments": {"script": "x = 1", "cwd": d}}})
+    pid = read_pid(pidfile)  # wait for it to start before cancelling it
     c.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": c.next_id}})
     r = c.request("ping", timeout=20)
     check("result" in r and c.q.empty(), "cancelled call sends no result; server still answers")
+    check(pid is not None and wait_dead(pid), "cancel kills the bob process")
     c.close()
 
     c = Client({"BOB": os.path.join(d, "no-such-bob")})
@@ -327,6 +392,17 @@ def test_cancel_before_worker_starts():
         dispatched.pop()()
     check(not evaluations and not replies, "cancel before dispatch neither calls Bob nor sends a result")
     check(not server._jobs, "cancel before dispatch leaves no active job")
+    # In a batch, the cancelled call must not hold the other request's array back.
+    dispatched, replies = [], []
+    with patch.object(server.threading, "Thread", DelayedThread), patch.object(server, "send", replies.append):
+        batch = server.Batch(2)
+        server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "eval", "arguments": {"script": "box(1,1,1)"}}}, server.Reply(batch))
+        server.handle({"jsonrpc": "2.0", "id": 3, "method": "ping"}, server.Reply(batch))
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}})
+        dispatched.pop()()
+    check(len(replies) == 1 and isinstance(replies[0], list) and [m.get("id") for m in replies[0]] == [3],
+          "a cancelled call in a batch still lets the array out")
 
 
 def test_thin_png_shrink(d):
@@ -375,6 +451,35 @@ def test_set_values():
         check(False, "sets: a value with both quotes is a tool error")
     except m.ToolError:
         check(True, "sets: a value with both quotes is a tool error")
+
+
+def test_fold_copies():
+    m = load_server()
+    part = lambda lo, hi: {"faces": 6, "watertight": True, "volume": 6, "bbox_min": lo, "bbox_max": hi}
+    same = {"a_%d" % i: part([i, 0, 0], [i + 1.0, 2, 3]) for i in range(4)}
+    check(m.fold_copies(same) == {"a_0..3": dict(part([0, 0, 0], [4, 2, 3]), copies=4)}, "copies: one entry")
+    far = {"a_%d" % i: part([x, 0, 0], [y, 2, 3]) for i, (x, y) in enumerate([(0, 1.234), (1000, 1001), (99.88, 101.1)])}
+    check(list(m.fold_copies(far)["a_0..2"])[0] == "copies", "copies: the size is known to 4 digits of the place")
+    boxes = {"x_1": part([-.5, -1, -1.5], [.5, 1, 1.5]), "x_2": part([-1.5, -1, -.5], [1.5, 1, .5]), "x_3": part([-1, -.5, -1.5], [1, .5, 1.5])}
+    r = m.fold_copies(boxes)["x_1..3"]
+    check("copies" not in r and r["parts"] == 3 and r["sizes"] == "vary", "copies: different boxes are not called copies")
+
+
+def test_live_waits_for_its_own_script(d):
+    """What ends just after a save may be the build of the script before it."""
+    m = load_server()
+    path = os.path.join(d, "race.pipe")
+    with open(path, "w") as f:
+        f.write("old = box(1)\n")
+    state = lambda v, src, status, *parts: {"v": v, "src": src, "status": status, "parts": dict.fromkeys(parts, {}), "warnings": []}
+    new = "new = box(1)\ntwo = box(2)\n"
+    old_id, new_id = [hashlib.sha256(s.encode()).hexdigest()[:16] for s in ("old = box(1)\n", new)]
+    states = [state(5, old_id, "building"), state(6, old_id, "ok", "old"), state(6, old_id, "ok", "old"),
+              state(7, new_id, "building"), state(8, new_id, "ok", "new", "two")]
+    m.preview_state = lambda link: states.pop(0) if len(states) > 1 else states[0]
+    m._previews[path] = (types.SimpleNamespace(poll=lambda: None), {"url": "http://127.0.0.1:1/"})
+    out, bad = m.tool_live({"path": path, "script": new}, types.SimpleNamespace(cancelled=False))
+    check(not bad and out[0]["text"].endswith("ok, 2 parts"), "live_preview: not the result of the script before")
 
 
 def test_bad_workdir(d):
@@ -432,8 +537,31 @@ def test_windows_paths(d):
             os.environ["BOB"] = old
 
 
+def test_live(c, d):
+    """live_preview starts one preview, updates it, reports errors and closes it."""
+    path = os.path.join(d, "live.pipe")
+    r = c.call("live_preview", {"path": "live.pipe", "script": "a = box(1)\n", "cwd": d})
+    link = body(r).split("\n")[0]
+    check(re.match(r"^http://127\.0\.0\.1:\d+/$", link) and body(r).endswith("ok, 1 parts"), "live_preview: started (%s)" % link)
+    page = urllib.request.urlopen(link, timeout=10).read()
+    check(b"<title>Bob" in page, "live_preview: the link opens the page")
+    r = c.call("live_preview", {"path": path, "script": "a = box(1)\nb = box(1, at=(3, 0, 0))\n"})
+    check(body(r).startswith(link + "\n") and body(r).endswith("ok, 2 parts"), "live_preview: same link after an update")
+    r = c.call("live_preview", {"path": path, "script": "a = boxx(1)\n"})
+    check(r["result"]["isError"] and "did you mean 'box'" in body(r), "live_preview: a script error comes back")
+    r = c.call("live_preview", {"path": path, "stop": True})
+    check(body(r) == "closed", "live_preview: closed")
+    try:
+        urllib.request.urlopen(link, timeout=5)
+        check(False, "live_preview: nothing left running")
+    except OSError:
+        check(True, "live_preview: nothing left running")
+    check(c.call("live_preview", {"path": "none.pipe", "cwd": d})["result"]["isError"], "live_preview: a missing file is an error")
+
+
 def main():
     bob = find_bob()
+    os.environ["BROWSER"] = "true"  # live_preview must not open a real browser here
     os.environ["BOB"] = bob
     print("bob: " + bob)
     d = tempfile.mkdtemp(prefix="bob_mcp_test_")
@@ -442,12 +570,15 @@ def main():
         test_protocol(c)
         test_tools(c, d)
         test_batch(c, d)
+        test_live(c, d)
         c.close()
         test_timeout_and_cancel(d)
         test_cancel_before_worker_starts()
         test_thin_png_shrink(d)
         test_preview_edges()
         test_set_values()
+        test_fold_copies()
+        test_live_waits_for_its_own_script(d)
         test_bad_workdir(d)
         test_windows_paths(d)
     finally:

@@ -1,0 +1,45 @@
+# Pip, a seedling with a wooden sword: a small game character with six named clips on one skeleton.
+# bob eval game_character.pipe --out pip.glb        (clips idle, walk, run, jump, turn, attack; prints the speed of walk and run)
+# bob eval game_character.pipe --frames 24 --render pip.gif
+clips("idle", "walk", "run", "jump", "turn", "attack")
+render(size=(480,480), spp=48)
+smooth(50)
+rig = skeleton("biped", 1, names="humanoid", root=true,
+  hips=(0,0,0.30), spine=(0,0,0.35), chest=(0,0,0.41), neck=(0,0,0.52), head=(0,0,0.56), shoulder_l=(0.03,0,0.49), arm_l=(0.095,0,0.485),
+  forearm_l=(0.165,0,0.405), hand_l=(0.225,-0.005,0.33), fingers_l=(0.25,-0.01,0.30), thigh_l=(0.06,0,0.29), shin_l=(0.065,-0.006,0.17), foot_l=(0.07,0.01,0.05), toes_l=(0.072,-0.07,0.02),
+  add=[("sprout",(0,0.01,0.94),(0,0.02,1.05),"head"), ("sprout2",0,(0,0.05,1.15),"sprout"),
+    ("scarf",(0.05,0.08,0.52),(0.07,0.18,0.45),"chest"), ("scarf2",0,(0.08,0.28,0.37),"scarf"),
+    ("weapon_r",(-0.24,-0.02,0.31),(-0.24,-0.12,0.31),"hand_r","socket")])
+p = cycle(rig, clip)
+# The head is large: in the jump the arms go out to the sides, not up past it.
+out = 55*keys(t, [(0.3,0),(0.5,1),(0.8,1),(1.05,0)]) if clip=="jump" else 0
+p = pose(p, arm_l=(0,-out,0), arm_r=(0,out,0), forearm_l=-out/2, forearm_r=-out/2)
+p = jiggle(p, ["sprout","scarf"], stiffness=2.8, damping=0.2, bend=35)
+
+# ---- modelled around the skeleton at rest
+def both(m) = m | mirror(x)
+def ring(z, r, s=0.85) = [(r*cos(2*pi*i/28), s*r*sin(2*pi*i/28), z) for i in range(28)]
+_coat = join(loft([ring(q[0],q[1]) for q in spline([(0.215,0.142),(0.23,0.150),(0.31,0.125),(0.40,0.108),(0.48,0.092),(0.525,0.058)],4)]),
+  both(tube([(0.05,0,0.475),(0.10,0,0.47),(0.165,0,0.402),(0.215,-0.004,0.342)], [0.05,0.048,0.043,0.047], segs=16))) | remesh(0.011)
+_legs = both(tube([(0.06,0,0.29),(0.065,-0.005,0.17),(0.07,0.008,0.06)], [0.058,0.045,0.042], segs=16))
+_boot = join(tube([(0.07,0.008,0.115),(0.07,0.008,0.05)], [0.055,0.052], segs=20), tube([(0.07,0.012,0.045),(0.072,-0.05,0.042),(0.073,-0.085,0.04)], [0.045,0.05,0.036], segs=20)) | cut(box(1,1,0.2,z0=-0.2)) | remesh(0.008)
+_head = sphere(0.215, segs=48, rings=32) | scale(1,0.92,0.95) | move(0,0,0.745)
+_eye = sphere(0.034, segs=24, rings=16) | scale(0.8,0.4,1.25) | move(0.078,-0.192,0.735)
+_leaf = [[(0.004+0.17*u, 0.045+0.055*v*sin(pi*u), 1.137+0.075*sin(2.3*u)+0.02*abs(v)*sin(pi*u)) for v in (-1,-0.6,-0.25,0,0.25,0.6,1)] for u in [i/14 for i in range(1,14)]]
+
+coat = _coat | bind(p) | mat("cloth", color=(0.80,0.36,0.17), roughness=0.85)
+legs = _legs | bind(p, ["hips","thigh_l","shin_l","foot_l","thigh_r","shin_r","foot_r"]) | mat("cloth", color=(0.24,0.27,0.38), roughness=0.9)
+boots = both(_boot) | bind(p, ["foot_l","toes_l","foot_r","toes_r"]) | mat("leather", color=(0.33,0.19,0.11), roughness=0.6)
+hands = both(sphere(0.045, segs=20, rings=14, at=(0.235,-0.01,0.318))) | bind(p, ["hand_l","hand_r"]) | mat("skin", color=(0.93,0.84,0.62), subsurface=0.3)
+head = _head | bind(p, "head") | mat("skin", color=(0.93,0.84,0.62), roughness=0.55, subsurface=0.3)
+eyes = both(_eye) | bind(p, "head") | mat("gloss", color=(0.07,0.05,0.05), roughness=0.12)
+stalk = tube(spline([(0,0.01,0.93),(0,0.015,1.0),(0,0.02,1.05),(0,0.045,1.14)],4), [0.02,0.014,0.013,0.013,0.013,0.012,0.012,0.012,0.012,0.011,0.011,0.011,0.01], segs=12) | bind(p, ["head","sprout","sprout2"]) | mat("leaf", color=(0.33,0.52,0.17))
+leaves = both(sheet(rows=_leaf, t=0.006)) | bind(p, "sprout2") | mat("leaf", color=(0.38,0.62,0.18), roughness=0.5, subsurface=0.4)
+scarf = join(torus(0.072,0.026) | scale(1,0.95,1) | move(0,0,0.525),
+  box(0.055,0.24,0.014,at=(0,0,0)) | subdivide(3) | rot(37,0,4) | move(0.066,0.175,0.455)) | bind(p, ["chest","scarf","scarf2"]) | mat("cloth", color=(0.95,0.75,0.22), roughness=0.8)
+sword = join(box(0.045,0.34,0.016,at=(-0.24,-0.28,0.31)) | bevel(vertical,0.018), box(0.12,0.025,0.03,at=(-0.24,-0.10,0.31)), cyl(0.012,0.13) | rot(90,0,0) | move(-0.24,-0.03,0.31)) | bind(p, "hand_r") | mat("oak")
+
+ground(color=(0.46,0.55,0.36), roughness=0.95)
+world(top=(0.45,0.62,0.85), horizon=(0.93,0.90,0.80), strength=0.9)
+sun(dir=(0.5,0.8,-1), strength=3)
+camera((1.5,-2.3,1.0), (0,0,0.56), fov=33)

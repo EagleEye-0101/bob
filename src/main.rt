@@ -26,18 +26,25 @@ macro_rules! put {
     }};
 }
 
+mod anim;
 mod at;
 mod conv;
 mod cli;
 mod csg;
+mod decimate;
 mod export;
+mod inset;
 mod lang;
 mod math;
 mod mesh;
+mod num;
+mod packed;
 mod ops;
 mod real;
 mod render;
+mod rig;
 mod text;
+mod uv;
 
 #[unconfined]
 fn main() {

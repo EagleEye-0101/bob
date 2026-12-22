@@ -1,0 +1,6 @@
+# handmade case: text3d_turkish; the Turkish letters (both cases, and circumflexes) must be closed solids, as capitals with their marks outside the letter height; lang="tr" gives i its dot
+# check: wt *
+A = text3d("ÇĞIİÖŞÜÂÎÛ", size=0.7, depth=0.1)
+B = text3d("çğıiöşüâîû", size=0.7, depth=0.1, lang="tr") | move(0, 2, 0)
+C = text3d("ilik ÇIKIŞ", height=9, depth=2) | move(0, 20, 0)
+P = box(70, 20, 2, z0=0) | add(text3d("ÇIKIŞ", height=9, depth=2) | align_z0(1.5)) | move(0, 50, 0)

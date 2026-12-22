@@ -1,0 +1,46 @@
+# A bird in flight: skinned wings that flap from the shoulder, with the elbow and the wrist behind.
+# bob eval bird_flight.pipe --out bird.glb        (a skinned, looping clip)
+# bob eval bird_flight.pipe --render bird.gif
+render(frames=24, fps=24, size=(640,480), spp=32, ground=false)
+rig = skeleton("bird", 1.4)
+
+# Body: rings along y from (y, z) and (half width, half height).
+_c = spline([(0.23,0.012),(0.16,0.006),(0.06,-0.002),(-0.05,0),(-0.12,0.016),(-0.18,0.040),(-0.225,0.050),(-0.262,0.050),(-0.285,0.046)], 5)
+_r = spline([(0.010,0.006),(0.034,0.024),(0.060,0.054),(0.069,0.066),(0.056,0.057),(0.041,0.043),(0.038,0.040),(0.026,0.027),(0.004,0.004)], 5)
+def ring(c, r, n=20) = [(r[0]*cos(2*pi*i/n), c[0], c[1]+r[1]*sin(2*pi*i/n)) for i in range(n)]
+_body = loft([ring(c, r) for c, r in zip(_c, _r)])
+_beak = loft([ring((-0.268,0.046), (0.013,0.012), 10), ring((-0.30,0.043), (0.008,0.008), 10), ring((-0.335,0.034), (0.002,0.003), 10)])
+
+# The arm of the wing: a thin airfoil from the body to past the wrist.
+def foil(x, y, c, h) = [(x, y+c*(0.5-0.5*cos(2*pi*i/16)), 0.030+h*sin(2*pi*i/16)*(1.1+0.6*cos(2*pi*i/16))+0.10*c*sin(pi*(0.5-0.5*cos(2*pi*i/16)))) for i in range(16)]
+_plan = spline([(0.02,-0.085,0.15),(0.10,-0.105,0.135),(0.22,-0.125,0.115),(0.33,-0.112,0.10),(0.44,-0.090,0.075),(0.52,-0.062,0.05),(0.575,-0.035,0.02)], 5)
+_arm = loft([foil(p[0], p[1], p[2], 0.012-0.012*p[0]) for p in _plan])
+
+# One flight feather from its root, along `a` degrees back from the wing's span, `l` long.
+def vane(l, w) = loft([(0,[(0.002,-0.001),(0.002,0.001),(-0.002,0.001),(-0.002,-0.001)])]+[(l*s, [(w*b*0.62,-0.0012),(w*b*0.62,0.0012),(-w*b*0.38,0.0012),(-w*b*0.38,-0.0012)]) for s,b in [(0.12,0.55),(0.3,0.85),(0.6,1),(0.82,0.92),(0.94,0.6),(1,0.15)]])
+def feather(x, y, z, a, l, w) = vane(l, w) | rot(90,0,0) | rot(3,0,0) | rot(0,0,180) | rot(0,-6,a-90) | move(x,y,z)
+_far = join([feather(0.44+0.012*i, -0.03-0.002*i, 0.036-0.0012*i, 78-7.2*i, 0.19+0.014*i-0.0004*i*i, 0.040) for i in range(10)])
+_near = join([feather(0.05+0.034*i, -0.03-0.012*sin(pi*i/11), 0.034, 92-1.3*i, 0.18+0.004*i, 0.056) for i in range(12)])
+_tail = join([feather(0.006*i, 0.17, 0.012-0.0008*abs(i), 90-8*i, 0.20-0.006*abs(i), 0.042) for i in range(-3,4)])
+
+# The flap: t=0 is the top. The wing beats down while sin is over 0.
+a = 2*pi*t
+def back(d) = sin(a - radians(d))
+def fold(d) = (1-back(d))/2
+def side(s, p, r, y) = (p, -s*r, s*y)
+def flap(s) = [("wing"+("_l" if s>0 else "_r"), side(s, 9*back(0), 6+36*cos(a), -8*fold(10))),
+  ("forewing"+("_l" if s>0 else "_r"), side(s, 4*back(20), -9+17*back(25), 10*fold(20))),
+  ("wingtip"+("_l" if s>0 else "_r"), side(s, 7*back(50), -8+24*back(50), 22*fold(40)))]
+p = pose(rig, flap(1)+flap(-1), move=(0,0,-0.022*back(15)), body=2*back(30), neck=-1.5*back(30), head=(0,0,0), tail=7*back(100), thigh_l=-60, thigh_r=-60)
+
+body = _body | bind(p) | smooth(60) | mat("plumage", color="#f2ead8", roughness=0.75)
+wings = _arm | mirror(x) | bind(p) | smooth(80) | mat("coverts", color="#2f7f93", roughness=0.65)
+_wing = ["wing_l","forewing_l","wingtip_l","wing_r","forewing_r","wingtip_r"]
+quills = join(_far, _near) | mirror(x) | bind(p, _wing) | mat("quills", color="#18323f", roughness=0.6)
+tail = _tail | bind(p, "tail") | mat("quills", color="#18323f")
+beak = _beak | bind(p, "head") | smooth(60) | mat("beak", color="#e8963a", roughness=0.4)
+eyes = sphere(0.0085, segs=16, rings=10, at=[(0.030,-0.238,0.060),(-0.030,-0.238,0.060)]) | bind(p, "head") | mat("eye", color="#101014", roughness=0.1)
+
+camera((1.15,-1.45,0.75), (0,0.02,0.02), fov=36)
+light("sun", dir=(-0.5,0.6,-1), power=3)
+world(top="#5b93c9", horizon="#d8e6ee", bottom="#93a7a8")

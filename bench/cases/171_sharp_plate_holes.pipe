@@ -1,0 +1,4 @@
+# handmade case: sharp_plate_holes; bevel(sharp) on plates with round holes moves the corners of the mesh instead of one cutter for each edge (#31)
+# check: all *
+round_holes = box(4,2,0.2) | cut(cyl(0.3,1,segs=48), at=[(1,0,0),(-1,0,0),(0,0.5,0)]) | bevel(sharp, 0.02)
+curved = box(4,2,0.2) | bevel(vertical, 0.3, segs=8) | cut(cyl(0.3,1,segs=64), at=[(1,0,0),(-1,0,0)]) | cut(box(0.5,0.5,1)) | bevel(sharp, 0.03, segs=3)

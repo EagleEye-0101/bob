@@ -1,0 +1,14 @@
+# A photograph from a short script: photo() sets the lens, the film and the room, and presets bring
+# wood that runs along each piece, woven cloth, uneven gloss and biscuits that all differ.
+table = box(1.6, 0.9, 0.04, z0=-0.04) | mat("oak")
+napkin = box(0.3, 0.22, 0.004, z0=0) | rot(0, 0, 14) | move(-0.19, -0.06, 0) | mat("fabric", color="#7d93a6")
+_cup = revolve([(0, 0.004), (0.026, 0), (0.036, 0.02), (0.041, 0.08), (0.0385, 0.08), (0.033, 0.021), (0, 0.009)], segs=64)
+cup = _cup | add(arc_tube((0.0385, 0, 0.045), 0.024, start=-100, end=88, r=0.0045)) | mat("ceramic", color="#e9e4da")
+tea = cyl(0.0384, 0.004, segs=64, z0=0.066) | mat("tea", color="#7a3410", roughness=0.05)
+plate = revolve([(0, 0), (0.05, 0), (0.095, 0.014), (0.094, 0.017), (0.05, 0.005), (0, 0.005)], segs=64) | move(-0.19, -0.04, 0.004) | mat("ceramic")
+_biscuit = cyl(0.027, 0.009, segs=48, z0=0) | bevel(all, 0.003, segs=3)
+biscuits = join([_biscuit | move(-0.19 + 0.032*cos(120*i + 60*(i//3)), -0.04 + 0.032*sin(120*i + 60*(i//3)), 0.0095 + 0.0095*(i//3)) for i in range(6)]) | mat("biscuit clay", color="#c98d4e")
+_t = [(0.06, -0.12, 0.004), (0.14, -0.08, 0.007), (0.2, -0.05, 0.004)]
+spoon = tube(_t, r=[0.0022, 0.002, 0.003]) | add(sphere(0.013) | scale(1.5, 1, 0.3) | rot(0, 0, 25) | move(0.21, -0.045, 0.005)) | mat("steel")
+camera((0.16, -0.62, 0.3), (-0.05, 0, 0.03), fov=32)
+photo(size=(960, 600))

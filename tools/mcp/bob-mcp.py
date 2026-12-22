@@ -17,6 +17,8 @@ Environment:
 """
 
 import base64
+import hashlib
+import http.client
 import json
 import os
 import re
@@ -29,6 +31,7 @@ import threading
 import time
 import zlib
 from itertools import accumulate
+from urllib.parse import urlsplit
 
 SERVER_VERSION = "0.1.0"
 MODERN = ["2026-07-28"]
@@ -39,25 +42,25 @@ IMAGE_BYTES = 700_000  # largest PNG sent back as-is (base64 grows it by a third
 SHOW_WIDTH = 512  # default width of the picture sent back: images cost many tokens
 INSTRUCTIONS = (
     "Bob builds solid parts and renders scenes from short scripts. Read spec once. eval checks "
-    "every part (fix parts not watertight or in more pieces than meant, and act on warnings); "
-    "render with preview=true to check the look. Relative paths are resolved against cwd."
+    "every part: fix leaks, stray pieces and warnings. render with preview=true to check the look. "
+    "Relative paths are in cwd."
 )
 
-CWD = {"type": "string", "description": "Working directory for relative paths"}
-SCRIPT = {"type": "string", "description": "Bob script"}
+CWD = {"type": "string"}
+SCRIPT = {"type": "string"}
 TOOLS = [
     {
         "name": "spec",
-        "description": "Bob's language reference. topic: none for the core, or materials, scene, anim, sculta, cli, all.",
+        "description": "Bob's language reference. topic: none for the core, or materials, scene, anim, rig, sculta, cli, all.",
         "inputSchema": {"type": "object", "properties": {"topic": {"type": "string"}}},
         "annotations": {"readOnlyHint": True},
     },
     {
         "name": "eval",
-        "description": "Run a script; returns each part's checks (watertight, volume, bbox; components if not 1, genus if not 0) "
-        "and warnings as JSON. out: files to export (.glb .stl .obj), the last part or all with scene=true. "
-        "Batch, one call for many models: scripts {name: script} and/or sets [{var: value}, ...] (variants of "
-        "script, each replacing the script's top-level var = ...); writes out_dir/<name>[_k].<ext>, one JSON line each.",
+        "description": "Run a script: warnings, then a line per part (F faces, WT=ok watertight or NO, pieces if not 1, g genus if not 0, "
+        "vol, bbox; like copies as one, name_0..9). out: files to write (.glb .stl .obj .3mf), the last part or all with scene=true. "
+        "Many models in one call: scripts {name: script} and/or sets [{var: value}, ...] (variants, replacing the script's "
+        "top-level var = ...); writes out_dir/<name>[_k].<ext>, a JSON line each.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -74,8 +77,8 @@ TOOLS = [
     },
     {
         "name": "render",
-        "description": "Render a script to out (.png .gif .y4m) and show the PNG. preview=true: small and fast. "
-        "show: width of the picture sent back (default 512, 0 for none). frames>1 animates.",
+        "description": "Render a script to out (.png .gif .y4m) and show the PNG. preview: small and fast. "
+        "show: width sent back (default 512, 0 for none). frames>1 animates.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -89,6 +92,22 @@ TOOLS = [
                 "cwd": CWD,
             },
             "required": ["script", "out"],
+        },
+    },
+    {
+        "name": "live_preview",
+        "description": "Link to a live 3D view of path (.pipe) for the user, updated on every save. "
+        "script: write it to path first. lan: also a phone link.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "script": SCRIPT,
+                "lan": {"type": "boolean"},
+                "stop": {"type": "boolean"},
+                "cwd": CWD,
+            },
+            "required": ["path"],
         },
     },
     {
@@ -473,8 +492,45 @@ def text(s):
     return {"type": "text", "text": s}
 
 
-def report(code, stdout, stderr, drop=()):
-    """Bob's JSON report with its stderr (errors) in front; isError when it failed."""
+def fold_copies(parts):
+    """The parts with each run of 3 or more numbered ones (leaf_0, leaf_1, ...) that have the
+    same checks as one entry, "leaf_0..93", with their count and the box around them all. A
+    scene of 100 copies would otherwise cost thousands of tokens on every run. They are "copies"
+    when they differ only in place; parts of other sizes, turned or not alike at all, are "parts"
+    whose "sizes" vary."""
+    runs = []  # [stem, first, last, stats, lo, hi]
+    for name, part in parts.items():
+        stem, _, num = name.rpartition("_")
+        at = int(num) if stem and num.isdecimal() and str(int(num)) == num else None
+        rest = {k: v for k, v in part.items() if k not in ("bbox_min", "bbox_max")}
+        lo, hi = part.get("bbox_min"), part.get("bbox_max")
+        r = runs[-1] if runs else None
+        if r and at is not None and lo and hi and r[4] and r[0] == stem and at == r[2] + 1 and rest == r[3]:
+            r[2], r[4], r[5] = at, list(map(min, r[4], lo)), list(map(max, r[5], hi))
+            r[6].append((name, part))
+        else:
+            runs.append([stem, at, at, rest, lo, hi, [(name, part)]])
+    out = {}
+    for stem, first, last, rest, lo, hi, each in runs:
+        if len(each) < 3:
+            out.update(each)
+        else:
+            sizes = [box_size(p) for _, p in each]
+            same = all(abs(a - b) <= t + u for s, t in sizes for r, u in sizes[:1] for a, b in zip(s, r))
+            head = {"copies": len(each)} if same else {"parts": len(each), "sizes": "vary"}
+            out["%s_%d..%d" % (stem, first, last)] = dict(head, **rest, bbox_min=lo, bbox_max=hi)
+    return out
+
+
+def box_size(part):
+    """The size of a part's box, and how far it can be off: Bob gives 4 digits of each number."""
+    lo, hi = part["bbox_min"], part["bbox_max"]
+    return [b - a for a, b in zip(lo, hi)], 1e-3 * max(map(abs, lo + hi))
+
+
+def report(code, stdout, stderr, drop=(), brief=False):
+    """Bob's JSON report with its stderr (errors) in front; isError when it failed. brief: of the
+    parts, only those that leak (eval gives the rest)."""
     ok = code == 0
     try:
         rep = json.loads(stdout)
@@ -482,6 +538,12 @@ def report(code, stdout, stderr, drop=()):
         if isinstance(rep, dict):
             for k in drop:
                 rep.pop(k, None)
+            if isinstance(rep.get("parts"), dict):
+                rep["parts"] = fold_copies(rep["parts"])
+                if brief:
+                    rep["parts"] = {k: v for k, v in rep["parts"].items() if not v.get("watertight")}
+                    if not rep["parts"]:
+                        del rep["parts"]
         stdout = json.dumps(rep, separators=(",", ":"))
     except ValueError:
         pass
@@ -606,8 +668,8 @@ def tool_batch(args, job):
         raise ToolError("ext must be a list of file types")
     exts = [e.lower().lstrip(".") if isinstance(e, str) else e for e in exts]
     for e in exts:
-        if e not in ("glb", "stl", "obj", "png"):
-            raise ToolError("ext is glb, stl, obj or png")
+        if e not in ("glb", "stl", "obj", "3mf", "png"):
+            raise ToolError("ext is glb, stl, obj, 3mf or png")
     if out_dir:
         arg, full = bob_path(out_dir, cwd, mode)
         try:
@@ -643,6 +705,8 @@ def tool_batch(args, job):
             name = "%s_%d" % (name, len(lines) % len(sets))
         for key in ("elapsed_ms", "written", "set"):
             rep.pop(key, None)
+        if isinstance(rep.get("parts"), dict):
+            rep["parts"] = fold_copies(rep["parts"])
         good += rep.get("ok") is True
         lines.append(dict({"name": name}, **rep))
     head = "%d/%d ok" % (good, n)
@@ -659,19 +723,22 @@ def tool_eval(args, job):
     script = get_str(args, "script", True)
     cwd = work_dir(args)
     _, mode = find_bob()
-    argv = ["eval", "--json"]
+    argv = ["eval"]
     outs = args.get("out") or []
     if isinstance(outs, str):
         outs = [outs]
     if not isinstance(outs, list) or not all(isinstance(o, str) for o in outs):
         raise ToolError("out must be a list of file paths")
     for o in outs:
-        argv += ["--out", prepare_out(o, cwd, mode, (".glb", ".stl", ".obj"))]
+        argv += ["--out", prepare_out(o, cwd, mode, (".glb", ".stl", ".obj", ".3mf"))]
     if args.get("scene"):
         argv.append("--scene")
     argv.append("-")
     code, out, err = run_bob(argv, cwd, script.encode("utf-8"), timeout_for(120), job)
-    msg, failed = report(code, out, err, ("written",))
+    # The text report says the same as the JSON in about half the size; its first line has the time
+    # and its last ones the files, which are named below as the host sees them.
+    lines = [l for l in out.splitlines() if not l.startswith(("OK [", "wrote "))]
+    msg, failed = "\n".join([l for l in [err.strip()] + lines if l]) or "(no output, exit code %d)" % code, code != 0
     if outs and not failed:
         msg += "\nwrote: " + ", ".join(os.path.normpath(os.path.join(cwd, o)) for o in outs)
     return [text(msg)], failed
@@ -708,7 +775,7 @@ def tool_render(args, job):
     show = SHOW_WIDTH if show is None else show
     argv.append("-")
     code, stdout, err = run_bob(argv, cwd, script.encode("utf-8"), timeout_for(900), job)
-    msg, failed = report(code, stdout, err, ("written",))
+    msg, failed = report(code, stdout, err, ("written", "elapsed_ms", "render"), True)
     content = []
     if not failed:
         try:
@@ -741,7 +808,109 @@ def tool_inspect(args, job):
     return [text(msg)], failed
 
 
-HANDLERS = {"spec": tool_spec, "eval": tool_eval, "render": tool_render, "inspect": tool_inspect}
+_previews = {}  # script path: (bob-live process, the links it printed)
+_previews_lock = threading.Lock()
+
+
+def close_preview(full):
+    proc, _ = _previews.pop(full, (None, None))
+    if proc is None or proc.poll() is not None:
+        return False
+    try:
+        proc.stdin.close()  # bob-live --stdin cleans up and stops
+        proc.wait(5)
+    except (OSError, subprocess.TimeoutExpired):
+        stop(proc)
+    return True
+
+
+def preview_state(link):
+    u = urlsplit(link)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    try:
+        c.request("GET", "/state" + ("?" + u.query if u.query else ""))
+        return json.loads(c.getresponse().read())
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise ToolError("the live preview does not answer: %s" % e)
+    finally:
+        c.close()
+
+
+def read_script(path):
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def script_id(script):
+    """What bob-live puts in its state to say which text of the script the state is of."""
+    return hashlib.sha256(script.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def tool_live(args, job):
+    cwd = work_dir(args)
+    full = os.path.normpath(os.path.join(cwd, os.path.expanduser(get_str(args, "path", True))))
+    if args.get("stop"):
+        with _previews_lock:
+            return [text("closed" if close_preview(full) else "it was not open")], False
+    if not full.lower().endswith(".pipe"):
+        raise ToolError("path must be a .pipe file")
+    here = os.path.dirname(os.path.realpath(__file__))
+    live = next((p for p in (os.path.join(here, "bob-live.py"), os.path.join(here, "..", "live", "bob-live.py")) if os.path.isfile(p)), None)
+    if live is None:
+        raise ToolError("bob-live.py is not beside bob-mcp.py; run Bob's installer again")
+    script = get_str(args, "script")
+    lan = bool(args.get("lan"))
+    with _previews_lock:
+        proc, info = _previews.get(full, (None, None))
+        if proc is not None and (proc.poll() is not None or (lan and "lan" not in info)):
+            close_preview(full)
+            proc = None
+        if script is not None:
+            try:
+                if not os.path.isfile(full) or read_script(full) != script:
+                    os.makedirs(os.path.dirname(full), exist_ok=True)
+                    with open(full, "w", encoding="utf-8") as f:
+                        f.write(script)
+            except OSError as e:
+                raise ToolError("cannot write %s: %s" % (full, e))
+        elif not os.path.isfile(full):
+            raise ToolError("%s: no such file" % full)
+        if proc is None:
+            proc = subprocess.Popen(
+                [sys.executable, live, full, "--json", "--stdin", "--cwd", cwd] + (["--lan"] if lan else []),
+                cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=0x08000000 if WINDOWS else 0,
+            )
+            try:
+                info = json.loads(proc.stdout.readline())
+            except ValueError:
+                raise ToolError("the live preview did not start: " + proc.stderr.read().decode("utf-8", "replace").strip()[-500:])
+            _previews[full] = (proc, info)
+    end = time.monotonic() + 30
+    want = None
+    while True:
+        s = preview_state(info["url"])
+        # A build or a render of the text before this one can still end meanwhile: take only a
+        # state that is of the file as it is now.
+        try:
+            want = script_id(read_script(full))
+        except OSError:
+            pass
+        done = s["status"] != "building" and s.get("src", want) == want
+        if done or time.monotonic() > end:
+            break
+        if job.cancelled:
+            raise Cancelled()
+        time.sleep(0.03)
+    msg = info["url"] + ("\non a phone: " + info["lan"] if "lan" in info else "") + "\nupdates on every save of " + full + "\n"
+    if not done:
+        return [text(msg + "still building")], False
+    if s["status"] == "error":
+        return [text(msg + "error: " + s["error"]["message"])], True
+    return [text(msg + "\n".join(["ok, %d parts" % len(s["parts"])] + s["warnings"]))], False
+
+
+HANDLERS = {"spec": tool_spec, "eval": tool_eval, "render": tool_render, "live_preview": tool_live, "inspect": tool_inspect}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -768,22 +937,60 @@ def server_meta():
     return {"io.modelcontextprotocol/serverInfo": {"name": "bob", "version": SERVER_VERSION}}
 
 
-def result(rid, res):
+class Reply:
+    """Where a request's response goes: out at once, or into its batch's array."""
+
+    def __init__(self, batch=None):
+        self.batch = batch
+
+    def send(self, msg):
+        if self.batch is None:
+            send(msg)
+        else:
+            self.batch.done(msg)
+
+    def close(self):
+        """The request will never answer (it was cancelled): let its batch finish."""
+        if self.batch is not None:
+            self.batch.done(None)
+
+
+class Batch:
+    """A JSON-RPC batch request: its answers go out together, as one array."""
+
+    def __init__(self, n):
+        self.left = n
+        self.msgs = []
+        self.lock = threading.Lock()
+
+    def done(self, msg):
+        with self.lock:
+            if msg is not None:
+                self.msgs.append(msg)
+            self.left -= 1
+            if self.left == 0 and self.msgs:
+                send(self.msgs)
+
+
+SINGLE = Reply()
+
+
+def result(rid, res, reply=SINGLE):
     res.setdefault("resultType", "complete")
     res.setdefault("_meta", {}).update(server_meta())
-    send({"jsonrpc": "2.0", "id": rid, "result": res})
+    reply.send({"jsonrpc": "2.0", "id": rid, "result": res})
 
 
-def error(rid, code, message, data=None):
+def error(rid, code, message, data=None, reply=SINGLE):
     e = {"code": code, "message": message}
     if data is not None:
         e["data"] = data
-    send({"jsonrpc": "2.0", "id": rid, "error": e})
+    reply.send({"jsonrpc": "2.0", "id": rid, "error": e})
 
 
 class Job:
-    def __init__(self, rid, token):
-        self.rid, self.token = rid, token
+    def __init__(self, rid, token, reply=SINGLE):
+        self.rid, self.token, self.reply = rid, token, reply
         self.cancelled, self.proc = False, None
         self.count, self.last = 0, time.monotonic()
 
@@ -807,13 +1014,13 @@ def call_tool(job, params):
     args = params.get("arguments") or {}
     try:
         if job.cancelled:
-            return
+            raise Cancelled()
         if not isinstance(args, dict):
             raise ToolError("arguments must be an object")
         content, failed = HANDLERS[name](args, job)
         res = {"content": content, "isError": failed}
     except Cancelled:
-        return
+        job.cancelled = True
     except ToolError as e:
         res = {"content": [text(str(e))], "isError": True}
     except Exception as e:  # a bug here should still reach the agent as a readable result
@@ -823,16 +1030,18 @@ def call_tool(job, params):
         with _jobs_lock:
             _jobs.pop(rid, None)
     if not job.cancelled:
-        result(rid, res)
+        result(rid, res, job.reply)
+    else:
+        job.reply.close()
 
 
 def capabilities():
     return {"tools": {"listChanged": False}}
 
 
-def handle(msg):
+def handle(msg, reply=SINGLE):
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
-        error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request")
+        error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request", reply=reply)
         return
     method = msg.get("method")
     rid = msg.get("id")
@@ -840,7 +1049,7 @@ def handle(msg):
     if not isinstance(method, str):
         if "id" in msg and ("result" in msg or "error" in msg):
             return  # a response to nothing we sent; ignore
-        error(rid, -32600, "Invalid Request")
+        error(rid, -32600, "Invalid Request", reply=reply)
         return
     if "id" not in msg:  # notification
         if method == "notifications/cancelled":
@@ -850,12 +1059,12 @@ def handle(msg):
                 job.cancelled = True
         return
     if not isinstance(params, dict):
-        error(rid, -32602, "params must be an object")
+        error(rid, -32602, "params must be an object", reply=reply)
         return
     meta = params.get("_meta") or {}
     version = meta.get("io.modelcontextprotocol/protocolVersion") if isinstance(meta, dict) else None
     if version is not None and version not in SUPPORTED:
-        error(rid, -32022, "Unsupported protocol version", {"supported": SUPPORTED, "requested": version})
+        error(rid, -32022, "Unsupported protocol version", {"supported": SUPPORTED, "requested": version}, reply=reply)
         return
     if method == "initialize":
         asked = params.get("protocolVersion")
@@ -867,6 +1076,7 @@ def handle(msg):
                 "serverInfo": {"name": "bob", "title": "Bob", "version": SERVER_VERSION},
                 "instructions": INSTRUCTIONS,
             },
+            reply,
         )
     elif method == "server/discover":
         result(
@@ -878,18 +1088,19 @@ def handle(msg):
                 "ttlMs": 3600000,
                 "cacheScope": "public",
             },
+            reply,
         )
     elif method == "ping":
-        result(rid, {})
+        result(rid, {}, reply)
     elif method == "tools/list":
-        result(rid, {"tools": TOOLS, "ttlMs": 3600000, "cacheScope": "public"})
+        result(rid, {"tools": TOOLS, "ttlMs": 3600000, "cacheScope": "public"}, reply)
     elif method == "tools/call":
         name = params.get("name")
         if not isinstance(name, str) or name not in HANDLERS:
-            error(rid, -32602, "Unknown tool: %s" % (name,))
+            error(rid, -32602, "Unknown tool: %s" % (name,), reply=reply)
             return
         token = meta.get("progressToken") if isinstance(meta, dict) else None
-        job = Job(rid, token)
+        job = Job(rid, token, reply)
         with _jobs_lock:
             _jobs[rid] = job
         try:
@@ -897,12 +1108,21 @@ def handle(msg):
         except RuntimeError:
             with _jobs_lock:
                 _jobs.pop(rid, None)
-            error(rid, -32603, "Unable to start tool worker")
+            error(rid, -32603, "Unable to start tool worker", reply=reply)
     elif method in ("resources/list", "prompts/list"):
         key = method.split("/")[0]
-        result(rid, {key: [], "ttlMs": 3600000, "cacheScope": "public"})
+        result(rid, {key: [], "ttlMs": 3600000, "cacheScope": "public"}, reply)
     else:
-        error(rid, -32601, "Method not found: %s" % method)
+        error(rid, -32601, "Method not found: %s" % method, reply=reply)
+
+
+def replies_to(m):
+    """Whether a message gets a response: not a notification, and not a response."""
+    if not isinstance(m, dict) or m.get("jsonrpc") != "2.0":
+        return True
+    if not isinstance(m.get("method"), str):
+        return not ("id" in m and ("result" in m or "error" in m))
+    return "id" in m
 
 
 def main():
@@ -920,13 +1140,19 @@ def main():
         except (ValueError, UnicodeDecodeError):
             error(None, -32700, "Parse error")
             continue
+        if isinstance(msg, list) and not msg:
+            error(None, -32600, "Invalid Request")  # an empty batch
+            continue
+        # A batch is answered with one array, so each request's reply is collected.
+        batch = Batch(sum(1 for m in msg if replies_to(m))) if isinstance(msg, list) else None
         for m in msg if isinstance(msg, list) else [msg]:
+            reply = Reply(batch) if batch else SINGLE
             try:
-                handle(m)
+                handle(m, reply)
             except Exception as e:
                 log("error handling message: %r" % (e,))
-                if isinstance(m, dict) and "id" in m and m.get("method"):
-                    error(m.get("id"), -32603, "Internal error")
+                if replies_to(m):
+                    error(m.get("id") if isinstance(m, dict) else None, -32603, "Internal error", reply=reply)
     # stdin closed: stop any bob still running, then exit.
     with _jobs_lock:
         jobs = list(_jobs.values())
@@ -934,6 +1160,8 @@ def main():
         job.cancelled = True
         if job.proc and job.proc.poll() is None:
             stop(job.proc)
+    for full in list(_previews):
+        close_preview(full)
 
 
 if __name__ == "__main__":

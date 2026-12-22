@@ -58,15 +58,39 @@ pub fn in_range(tris: &[[u32; 3]], vertex_count: u32) -> bool
     true
 }
 
-/// Whether `key` is in `sorted`, which is in increasing order. A yes is checked before it is given,
-/// so it holds whatever the search does.
+/// For each of `count` vertices, where the edges that leave it start in `sorted`, which is in
+/// increasing order. Only a hint: what `meets` finds with it is checked.
 #[total]
-fn contains(sorted: &[u64], key: u64) -> bool
+fn starts(sorted: &[u64], count: usize) -> Vec<usize> {
+    let mut out = vec![0; count];
+    let mut i = sorted.len();
+    while i > 0 {
+        i -= 1;
+        if let Some(at) = out.get_mut((sorted[i] / 4294967296) as usize) {
+            *at = i;
+        }
+    }
+    out
+}
+
+/// Whether the edge at `next[v]` is `key`, an edge that leaves v; the next call looks one further.
+/// Looking for the reverse of each edge in increasing order asks for those that leave v in
+/// increasing order too, so in a closed surface each is the one after the last. A yes is checked
+/// before it is given, so it holds whatever `next` says.
+#[total]
+fn meets(sorted: &[u64], next: &mut Vec<usize>, key: u64) -> bool
     ensures { result ≡ true → Mem key sorted.now }
 {
-    match sorted.binary_search(&key) {
-        Ok(at) => sorted[at] == key,
-        Err(_) => false,
+    match next.get_mut((key / 4294967296) as usize) {
+        Some(at) => {
+            let i = *at;
+            if i >= sorted.len() {
+                return false;
+            }
+            *at = i + 1;
+            sorted[i] == key
+        }
+        None => false,
     }
 }
 
@@ -89,11 +113,12 @@ pub fn is_closed(tris: &[[u32; 3]], vertex_count: u32) -> bool
         }
         i += 1;
     }
+    let mut next = starts(&keys, vertex_count as usize);
     let mut j = 0;
     while j < keys.len() {
         let back = flip(keys[j]);
         // An edge from a vertex to itself would be its own reverse.
-        if back == keys[j] || !contains(&keys, back) {
+        if back == keys[j] || !meets(&keys, &mut next, back) {
             return false;
         }
         j += 1;

@@ -1,0 +1,3 @@
+# All four edges reverse, leaving an apparently simple inner polygon.
+# check: error eval
+p = box(1) | inset(top, 0.6)

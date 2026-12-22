@@ -40,6 +40,9 @@ if ! python3 bench/fuzz.py check --expect pass bench/cases/*.pipe; then status=1
 echo "== MCP server (tools/mcp)"
 if ! python3 tools/mcp/test_mcp.py | grep -v '^ok '; then status=1; fi
 
+echo "== live preview (tools/live)"
+if ! python3 bench/test_live.py; then status=1; fi
+
 echo "== batch runs and --set (bench/test_batch.py)"
 if ! python3 bench/test_batch.py | grep -v '^ok '; then status=1; fi
 

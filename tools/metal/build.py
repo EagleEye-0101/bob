@@ -24,7 +24,7 @@ def prepare(work):
         code = convert(name, path.read_text(encoding="utf-8"))
         (work / f"{name}.rs").write_text(code, encoding="utf-8")
     # Keep the integration points visible together. Fail on context drift.
-    for patch in ("dispatch.patch", "frames.patch"):
+    for patch in ("dispatch.patch", "frames.patch", "view.patch"):
         subprocess.run(["patch", "-p0", "-f", "-F0", "-s", "-i", HERE / patch],
                        cwd=work, check=True)
     (work / "cli").symlink_to(HERE, target_is_directory=True)
@@ -43,16 +43,18 @@ def main():
         prepare(work)
         # Keep Metal source embedded for runtime compilation, so a separate
         # download of Xcode's offline shader compiler isn't required.
-        subprocess.run(["xcrun", "clang", "-O3", "-Wall", "-fobjc-arc", "-arch", "arm64",
-                        "-mmacosx-version-min=13.0", "-c", HERE / "Bridge.m", "-o", "Bridge.o"],
-                       cwd=work, check=True)
+        for name in ("Bridge", "View"):
+            subprocess.run(["xcrun", "clang", "-O3", "-Wall", "-fobjc-arc", "-arch", "arm64",
+                            "-mmacosx-version-min=13.0", "-c", HERE / f"{name}.m", "-o", f"{name}.o"],
+                           cwd=work, check=True)
         # Clang's runtime supplies the @available check in Bridge.m. Some
         # rustc versions pass -nodefaultlibs and omit it at link time.
         runtime = subprocess.check_output(
             ["xcrun", "clang", "-print-file-name=libclang_rt.osx.a"], text=True).strip()
         subprocess.run(["rustc", "--edition=2021", "--target=aarch64-apple-darwin", "-O",
-                        "-C", "strip=symbols", "-C", "link-arg=Bridge.o", "-C", f"link-arg={runtime}",
-                        "-l", "framework=Foundation", "-l", "framework=Metal", "-l", "objc",
+                        "-C", "strip=symbols", "-C", "link-arg=Bridge.o", "-C", "link-arg=View.o",
+                        "-C", f"link-arg={runtime}", "-l", "framework=Foundation", "-l", "framework=Metal",
+                        "-l", "framework=Cocoa", "-l", "framework=QuartzCore", "-l", "objc",
                         "main.rs", "-o", "bob-metal"], cwd=work, check=True,
                        env={**os.environ, "MACOSX_DEPLOYMENT_TARGET": "13.0"})
         (work / "bob-metal").replace(OUT)

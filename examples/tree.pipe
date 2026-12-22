@@ -8,7 +8,7 @@ def tips(p, az, el, l, d) = ([tip(p, az, el, l)] if d < 3 else []) + ([t for c i
 _root = [(0, 0, -0.05), 20, 86, 1.8]
 trunk = join(limbs(_root[0], _root[1], _root[2], _root[3], 0.17, 5)) | smooth() | mat(color=(0.506, 0.424, 0.349), roughness=0.95)
 _ends = tips(_root[0], _root[1], _root[2], _root[3], 5)
-_leaf = icosphere(0.36, 1) | scale(1, 1, 0.7) | mat("leaves", color=(0.485, 0.68, 0.381), roughness=0.85)
+_leaf = icosphere(0.36, 1) | scale(1, 1, 0.7) | flat() | mat("leaves", color=(0.485, 0.68, 0.381), roughness=0.85)
 _leaf2 = _leaf | mat("leaves", color=(0.584, 0.735, 0.41), roughness=0.85)
 inst(_leaf, at=[_ends[i] for i in range(0, len(_ends), 2)], rot=(0, 0, 30), scale=0.9)
 inst(_leaf2, at=[_ends[i] for i in range(1, len(_ends), 2)], rot=(0, 0, 75), scale=1.1)

@@ -1,50 +1,38 @@
 --- cli.rs
 +++ cli.rs
-@@ -497,12 +497,12 @@
+@@ -602,12 +602,15 @@
      Some((w, h, px))
  }
  
--/// Renders frame `k` of `n` (evaluating the script again for it when there are several) and
--/// writes it to every picture and video the command line names; gives the render's statistics.
 +mod frames;
++
+ /// Evaluates the script again for the time `at` (in frames) if `again`, and gets its scene ready to
+ /// render: the threads, the limits and the pictures it uses.
  
  #[inline(never)]
--fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize, written: &mut Vec<String>) -> Result<String, String> {
--    if n > 1 {
-+fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: usize) -> Result<(), String> {
-+    // The first evaluation already gave frame 0 unless the script changed frames or fps.
-+    if n > 1 && (k != 0 || it.time[1].0 != n as f64 || it.time[2].0 != fps as f64) {
-         eval_loaded(it, src, o, k, n, fps).map_err(|e| cat!("frame ", k, ": ", e))?;
-     }
-     let sc = &mut it.scene;
-@@ -519,7 +519,10 @@
+ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: usize, again: bool) -> Result<(), String> {
+-    if again {
++    // The last evaluation may have been for this frame, unless the script changed frames or fps.
++    if again && (at.0 != it.time[0].0 || it.time[1].0 != n as f64 || it.time[2].0 != fps as f64) {
+         // The moments of one frame share the pictures, which take long to read.
+         let same = it.time[0].floor() == at.floor();
+         let (tex, images) = (std::mem::take(&mut it.scene.tex), std::mem::take(&mut it.scene.images));
+@@ -632,6 +635,12 @@
      if sc.render.spp > 1 << 16 {
          return Err(st("render: spp is at most 65536"));
      }
--    load_images(sc)?;
-+    load_images(sc)
-+}
-+
-+fn render_image(sc: &Scene, o: &Opts) -> Result<render::Image, String> {
-     // Renders show every finished part. Parts that only fed another
-     // part (helpers) are left out, unless --scene asks for everything.
-     let mut all: Vec<&Mesh> = Vec::new();
-@@ -532,7 +535,11 @@
-         all = sc.parts.iter().map(|p| &p.1).collect();
-     }
-     let start = std::time::Instant::now();
--    let img = render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0)?;
-+    render::render(sc, &all, o.metal, || rl(start.elapsed().as_secs_f64()) * 1000.0)
-+}
-+
-+fn write_frame(img: render::Image, o: &Opts, k: usize, n: usize, fps: usize,
-+               written: &mut Vec<String>) -> Result<String, String> {
-     for path in &o.renders {
-         let (w, h, px) = (img.w, img.h, &img.rgb);
-         let mut f = st(path);
-@@ -631,12 +638,7 @@
-         write_file(path, &data)?;
-         written.push(st(path));
++    if o.metal && sc.has_coat_map() {
++        return Err(st("Metal does not support clearcoat_tex; use --cpu"));
++    }
++    if o.metal && sc.uv_maps() {
++        return Err(st("Metal does not support pictures on by UVs; use --cpu"));
++    }
+     load_images(sc)
+ }
+ 
+@@ -980,12 +989,7 @@
+         }
+         it.held = held;
      }
 -    let mut render_stats = String::new();
 -    let mut k = 0;
@@ -53,6 +41,6 @@
 -        k += 1;
 -    }
 +    let render_stats = frames::run(&mut it, &src, o, n, fps, &mut written)?;
-     let found = std::mem::take(&mut it.scene.warn);
+     let spent = spent + rl(t1.elapsed().as_secs_f64());
      let sc = &it.scene;
-     let total = (rl(t0.elapsed().as_secs_f64()) * 1000.0).0;
+     let total = (spent * 1000.0).0;

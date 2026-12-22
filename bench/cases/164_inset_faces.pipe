@@ -1,0 +1,11 @@
+# Issue 31. A flat inset must leave a new face and four border faces.
+# Insetting the top again takes the flat top as one side (Sculta raises each of the five
+# faces): bench/test_inset.py.
+# check: all *
+panel = box(1) | inset(top, 0.1)
+recess = cyl(1, 2, segs=8) | inset(bottom, 0.15, -0.3)
+tilted = box(1, 2, 3) | rot(45, 0, 0) | inset(sides, 0.1, 0.2)
+blocks = box(1, 2, 3) | inset(all, 0.1, -0.05)
+plate = extrude2d([(0,0),(1,0),(1,0.4),(0.4,0.4),(0.4,1),(0,1)],0,1) | inset(top, 0.1, 0.2)
+# The deep recess passes the opposite vertex of this tetrahedron.
+deep = cone(1, 0, 1, segs=3) | inset(back, 0.3, -1.5)

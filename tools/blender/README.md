@@ -29,6 +29,7 @@ blender --python tools/blender/bob_import.py -- scene.pipe --bob ~/.local/bin/bo
 Add `-b` to run headless, and `--no-materials`, `--no-camera`, `--no-lights`, `--no-world` or
 `--no-ground` to turn an option off. `--bake` writes colour, roughness and normal maps from the
 rebuilt materials, which is what a glTF viewer needs when it cannot run Bob's shaders.
+`--bake-size` sets the map resolution (default 1024).
 
 ## Save an editable file
 
@@ -67,8 +68,10 @@ child objects or users outside the import keep their original origins.
   The two colours sit in a node labelled "Bob colors"; the scale is in the "q = p * scale" node.
 - **Use Bob camera** (on): makes Bob's camera the scene camera with the same vertical field of view
   and image size.
-- **Import lights** (on): point, spot and sun lights keep Bob's power (Blender watts and Bob's use
-  the same convention; the sun is in W/m2). Bob's area lights come back as square area lights.
+- **Import lights** (on) keeps Bob's power for point, spot and area lights in watts and sun
+  strength in W/m². With the `.pipe`, a scalar `size` makes a square area light and
+  `size=(width, height)` makes a rectangle. A list of positions in `at` gives each light
+  the same dimensions.
 - **Bob world** and **Bob ground** (on, need the `.pipe`): sets up Bob's gradient sky, HDRI or
   physical sky, and adds the ground plane Bob draws under the scene (500 m square).
 - With the `.pipe` known, the add-on also copies Bob's render settings: image size, tonemap and
@@ -82,13 +85,25 @@ The GLB carries meshes, the base PBR values (colour, metallic, roughness, clearc
 transmission and IOR, emission and its strength), lights, the camera, and per material
 `extras`: `bob_shader`, `bob_color`, `bob_color2`, `bob_scale`, and photo maps `bob_texture`,
 `bob_rough_tex`, `bob_bump_tex`, `bob_tscale`. A material's name adds Bob's
-preset extras (metal edge tint, brushed anisotropy, concrete and alpine bump).
+preset extras (metal edge tint, brushed anisotropy, concrete and alpine bump). Photo maps
+are looked up next to the `.glb` or `.pipe`. Bob stores Radiance `.hdr` maps in linear light.
 
 Everything else is read from the `.pipe` source when the add-on knows it: `bump`, `wear`, `dirt`,
-`plank`, `aniso`, `edge`, `lit`, `snow`, `round`, `depth`, area light sizes, sun angle, `world()`,
-`ground()` and `render()` (size, tonemap, exposure). Photo maps also come from the `.pipe` when
-the GLB is older and has no texture extras. From a bare GLB the remaining fields fall back to
-Bob's defaults: no bump, no wear or dirt, 1 m area lights, no world and no ground.
+`plank`, `aniso`, `brush`, `rough_var`, `edge`, `lit`, `snow`, `round`, `depth`, area light sizes, point and spot radii,
+sun angles, `world()`, `ground()` and `render()` (size, tonemap, exposure). Photo maps also come
+from the `.pipe` when the GLB is older and has no texture extras. With a bare GLB the add-on
+uses 1 m square area lights and omits bump, wear, dirt, world and ground. The hint reader
+handles simple expressions without executing the script. If it cannot determine a light's
+dimensions, it uses the GLB fallback.
+
+## Bake texture maps
+
+Bob shades procedural patterns and photo maps in world space, with no UVs. Other tools, and
+Blender's own bake, expect image maps. Tick **Bake texture maps** in the import dialog, or pass
+`--bake` (and optionally `--bake-size 1024`), to unwrap each mesh and bake colour, roughness and
+normals to packed images, then replace the node tree with those maps. Baking needs Cycles.
+
+The CPU-only `clearcoat_tex` mask is omitted from GLB and ignored by the importer.
 
 ## Run the importer tests
 
@@ -106,7 +121,7 @@ blender -b --factory-startup --python-exit-code 1 --python tools/blender/test_im
 ```
 
 The tests run in disposable scenes, save and reopen real Blender files, and check
-packed textures, part origins, the import operator and failure handling.
+packed textures, part origins, light dimensions and power, the import operator and failure handling.
 
 ## Known limits
 
@@ -122,8 +137,9 @@ packed textures, part origins, the import operator and failure handling.
   uses Bob's default (35% up the part).
 - Physical sky uses Blender's Nishita sky, with brightness scaled by eye; fog, haze and the
   city glow are only approximated, and `lens=` and `bloom=` are not reproduced.
-- Brushed metal uses a radial tangent around z; Bob brushes along y on flat faces, and Blender's
-  anisotropic highlight is grainier.
+- `brush="spun"` and `brush="sunburst"` use perpendicular anisotropy directions around z.
+  Without a brush setting, Blender keeps the radial tangent even on flat faces, where Bob
+  brushes along y. Blender's noise approximates the variation in gloss from `rough_var`.
 - Glass: Bob tints light once on the way in, Blender on the way in and out, so the add-on uses the
   square root of the colour; water's `depth=` becomes a Volume Absorption node (Beer's law, as in
   Bob). Bob has no caustics through glass, Cycles does.

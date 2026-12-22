@@ -1,0 +1,3 @@
+# A face selector that matches nothing must not silently return the part.
+# check: error eval
+p = box(1) | inset("banana", 0.1)

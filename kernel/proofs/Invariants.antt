@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.kernel.crate.given use edges-given, in_range-given, is_closed-given, pad-given
+from Rattle.kernel.crate.given use edges-given, in_range-given, is_closed-given, pad-given, starts-given
 from Rattle.kernel.specs use InRange, edges as edges-spec, flip
 from native.List use get_elem?, replicate
 from std.List use Mem
@@ -33,6 +33,13 @@ is_closed = record {
   loop-i-measure = λ now. length now.keys - now.i;
   loop-j = λ now. (k x : ℕ) → k < now.j → get_elem? now.keys k ≡ Some x → Mem (flip x) now.keys × (flip x ≢ x);
   loop-j-measure = λ now. length now.keys - now.j;
+}
+
+-- The scan for where each vertex's edges start goes down to 0.
+abbrev pub starts {𝓁} : starts-given {𝓁, _}
+starts = record {
+  loop-i = λ now. now.i ≤ length now.sorted.now;
+  loop-i-measure = λ now. now.i;
 }
 
 -- Each push brings the length closer to a multiple of four.

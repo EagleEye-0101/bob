@@ -1,0 +1,4 @@
+# handmade case: cut_hole_grid; a list of tools is cut from a small part in one boolean, and holes in columns are bridged in one order whatever the order of the list (1.0.1 to 1.0.3 took more than a minute on 400 holes)
+# check: all *
+_r = [0.45*i - 4.3 for i in range(20)]
+p = box(10, 10, 0.2) | cut(cyl(0.15, 1, segs=32), at=[(x, y, 0) for x in _r for y in _r])

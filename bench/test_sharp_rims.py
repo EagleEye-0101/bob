@@ -35,6 +35,15 @@ class SharpRims(unittest.TestCase):
         # The first ear is convex in double precision and concave in float.
         src = ("p = extrude2d([(1.9,2.19999999),(3.2,2.8),(2.2,3.8),"
                "(1.5,2.6),(-0.4,2.6),(0.6,1.6)],0,0.3)\n")
+        self.check_caps(src, 8)
+
+    def test_flattened_fan(self):
+        # The middle point rounds to y=1 in STL. Fanning the bottom cap
+        # from (0,1) then closes it with a zero-area triangle.
+        src = "p = extrude2d([(0.5,0.99999999),(1,1),(1,2),(0,2),(0,1)],0,0.3)\n"
+        self.check_caps(src, 6)
+
+    def check_caps(self, src, expected):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "ear.stl"
             self.evaluate(src, "--full", "--out", path)
@@ -44,7 +53,22 @@ class SharpRims(unittest.TestCase):
                     area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
                     self.assertGreater(area if az > 0 else -area, 0)
                     caps += 1
-            self.assertEqual(caps, 8)
+            self.assertEqual(caps, expected)
+
+    @unittest.skipUnless(os.environ.get("SCULTA"), "needs strict STL reimport")
+    def test_thin_ring_export(self):
+        # slow_5_ring_with_hole from #31. On 1.0.1, clipping a second time at
+        # float precision can introduce a crossing on a narrow cutter face.
+        src = (BENCH / "fixtures" / "sharp_rim_ring.pipe").read_text()
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ring.stl"
+            part = self.evaluate(src, "--full", "--out", path)
+            loaded = self.evaluate(f'p = load("{path.as_posix()}")\n', "--strict",
+                                   exe=os.environ["SCULTA"])
+            for mesh in (part, loaded):
+                self.assertTrue(mesh["watertight"])
+                self.assertEqual((mesh["components"], mesh["genus"]), (1, 1))
+            self.assertAlmostEqual(loaded["volume"] / part["volume"], 1, delta=1e-5)
 
     def test_sharp_walls_still_cut(self):
         src = "p = extrude2d([(0,0),(2,0),(2,1),(1,1),(1,2),(0,2)],0,0.5) | bevel(sharp,0.05)\n"

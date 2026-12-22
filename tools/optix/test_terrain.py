@@ -107,6 +107,9 @@ camera((0,-2,2),(0,0,0))"""
         # Steep relief forces ear clipping. The lake intersects the last cap.
         for args in (
             "res=2",
+            # Same grid with a warped cell and a nearly planar one.
+            "10,10,2,res=3",
+            "10,10,0.00001,res=3",
             "12,7,3,res=17,seed=-3.75,octaves=11,falloff=.15,flat=(1,2,1)",
             "14,8,120,res=19,seed=12,scale=.1,ridged=true,flat=(1,4,2)",
             "res=63,seed=3.2,octaves=12,ridged=true,scale=.8,flat=(0,2.2,1.1)",

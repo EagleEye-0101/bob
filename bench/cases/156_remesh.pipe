@@ -1,0 +1,7 @@
+# Surface Nets on the reported sphere, a handle, a cavity and a rotated sharp rim.
+# check: all *
+A = sphere(1) | remesh(0.1)
+A_t = sphere(1) | move(3,-2,1) | remesh(voxel_size=0.1)
+T = torus(1,0.25) | remesh()
+C = box(1) | cut(box(0.5)) | remesh(0.1)
+R = cyl(0.7,1.6) | rot(175.583,-21.384,-7.729) | remesh(0.12886)

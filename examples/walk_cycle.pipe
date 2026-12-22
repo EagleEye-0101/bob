@@ -1,0 +1,79 @@
+# A hiker walks: one skinned coverall, and boots, gloves, head and pack that follow the same skeleton.
+# reach() puts each foot where the ground takes it, so a planted foot never slides.
+# bob eval walk_cycle.pipe --out hiker.glb       (a skinned clip that walks on the spot, and loops)
+# bob eval walk_cycle.pipe --render walk.gif
+render(frames=24, fps=24, size=(480,560), spp=32, ground=false)
+# The ready-made biped, 1.7 m tall, with its arms moved to this body: NAME=(x,y,z) places a joint.
+rig = skeleton("biped", 1.7, arm_l=(0.165,0.002,1.360), forearm_l=(0.265,0.007,1.105), hand_l=(0.325,-0.016,0.885), fingers_l=(0.350,-0.030,0.800))
+smooth(60)
+
+# ---- the walk: one cycle in one second, `stride` metres of ground
+stride = 1.02
+stance = 0.6                                       # the part of a cycle that a foot is down
+def turn(u) = 2*pi*u
+def ramp(u, a, b) = ease(clamp((u-a)/(b-a), 0, 1))
+def pitch(u) = -20*(1-ramp(u,0,0.1)) + 48*ramp(u,0.34,stance) if u<stance else lerp(48,-20,ramp((u-stance)/(1-stance),0,0.95))
+# The ankle while the foot rolls by d degrees over a point of the sole that lies (y, z) from it.
+def roll(d, y, z) = (y*cos(radians(d))-z*sin(radians(d))-y, y*sin(radians(d))+z*cos(radians(d))-z)
+def rolled(u) = roll(pitch(u), -0.050, 0.0765) if u<0.2 else roll(pitch(u), 0.1375, 0.0765)
+def down(u) = (stride*(u-stance/2-0.01)+rolled(u)[0], 0.0765+rolled(u)[1]+0.00026*max(pitch(u),0))
+def herm(a, b, v, u) = (2*u*u*u-3*u*u+1)*a+(3*u*u-2*u*u*u)*b+(u*u*u-2*u*u+u+u*u*u-u*u)*v
+def swing(u) = (herm(down(stance-0.0001)[0], down(0)[0], stride*(1-stance), u), lerp(down(stance-0.0001)[1], down(0)[1], ease(u))+0.035*sin(pi*u))
+def step(u) = down(u) if u<stance else swing((u-stance)/(1-stance))
+u = t % 1
+w = (t+0.5) % 1
+c = cos(turn(u))
+m = cos(turn(u-0.3))
+sway = (0.022*m, 0, -0.040+0.016*cos(2*turn(u-0.3)))
+p = pose(rig, [("arm_l",(27*c,0,0)), ("arm_l",(0,12,0)), ("arm_r",(-27*c,0,0)), ("arm_r",(0,-12,0))], move=sway,
+  hips=(3,-3.5*m,-6*c), spine=(1,3*m,5*c), chest=(2,2*m,8*c), neck=(-3,-1*m,-4*c), head=(-2,0,-4*c),
+  shoulder_l=(0,4,0), shoulder_r=(0,-4,0), forearm_l=24-15*c, forearm_r=24+15*c, hand_l=8, hand_r=8, fingers_l=(0,22,0), fingers_r=(0,-22,0),
+  toes_l=(-max(pitch(u),0)*(1 if u<stance else 0.5),0,0), toes_r=(-max(pitch(w),0)*(1 if w<stance else 0.5),0,0))
+p = reach(p, "foot_l", (0.085, step(u)[0], step(u)[1]), bend=(0.08,-1,0), turn=(pitch(u),0,3))
+p = reach(p, "foot_r", (-0.085, step(w)[0], step(w)[1]), bend=(-0.08,-1,0), turn=(pitch(w),0,-3))
+
+# ---- the body, at rest
+def both(m) = m | mirror(x)
+def ring(z, y, rx, ry, n=28) = [(rx*cos(2*pi*i/n), y+ry*sin(2*pi*i/n), z) for i in range(n)]
+_trunk = loft([ring(q[0],q[1],q[2],r) for q,r in zip(spline([(0.822,0.020,0.08),(0.86,0.014,0.156),(0.92,0.008,0.166),(1.02,0,0.142),(1.12,0,0.148),(1.24,0.004,0.170),(1.33,0.010,0.165),(1.39,0.014,0.105),(1.435,0.012,0.066)],4),
+  [q[1] for q in spline([(0,0.045),(1,0.106),(2,0.120),(3,0.104),(4,0.110),(5,0.118),(6,0.104),(7,0.080),(8,0.064)],4)])])
+_leg = tube([(0.082,0.006,0.87),(0.094,0.002,0.72),(0.088,-0.007,0.485),(0.091,0.010,0.30),(0.092,0.012,0.13)], [0.090,0.076,0.064,0.059,0.050], segs=24)
+_sleeve = tube([(0.160,0.003,1.338),(0.212,0.004,1.230),(0.265,0.007,1.105),(0.300,-0.005,0.995),(0.319,-0.014,0.905)], [0.060,0.056,0.048,0.043,0.038], segs=20)
+_suit = join(_trunk, both(_leg), both(_sleeve), sphere(0.062, segs=24, rings=16, at=[(0.158,0.003,1.338),(-0.158,0.003,1.338)])) | remesh(0.021) | subsurf(1)
+
+_palm = sphere(1, segs=20, rings=14) | scale(0.024,0.044,0.058) | rot(0,-31,0) | move(0.560,-0.026,0.905)
+_glove = join(_palm, tube([(0.505,-0.012,0.985),(0.545,-0.020,0.930)], [0.050,0.032]), tube([(0.548,-0.050,0.925),(0.556,-0.082,0.893),(0.572,-0.094,0.858)], [0.015,0.014,0.010], segs=12),
+  [tube([(0.572,-0.030+0.0205*k,0.880),(0.592,-0.034+0.0215*k,0.842),(0.606,-0.036+0.0215*k,0.800+0.008*abs(k))], [0.0135,0.0125,0.0095], segs=12) for k in (-1.5,-0.5,0.5,1.5)]) | remesh(0.0065) | rot(0,15,0,origin=(0.532,-0.017,0.950)) | move(-0.207,0.001,-0.065)
+_boot = join(tube([(0.092,0.012,0.175),(0.092,0.012,0.10),(0.092,0.020,0.055)], [0.068,0.058,0.055], segs=24),
+  tube([(0.092,0.040,0.046),(0.093,-0.040,0.050),(0.095,-0.120,0.040),(0.096,-0.170,0.030)], [0.050,0.050,0.052,0.040], segs=24)) | remesh(0.012) | bisect(normal=(0,0,-1), offset=0)
+
+_skull = join(sphere(1, segs=32, rings=24) | scale(0.093,0.108,0.118) | move(0,-0.008,1.605), sphere(1, segs=24, rings=18) | scale(0.066,0.074,0.068) | move(0,-0.022,1.538),
+  tube([(0,0.018,1.40),(0,0.006,1.54)], 0.050, segs=20), sphere(1, segs=16, rings=12) | scale(0.017,0.022,0.018) | move(0,-0.118,1.578),
+  sphere(1, segs=16, rings=12, at=[(1,0,0)]) | scale(0.014,0.026,0.034) | rot(0,0,0) | move(0.082,0.004,1.585), sphere(1, segs=16, rings=12) | scale(0.014,0.026,0.034) | move(-0.096,0.004,1.585)) | remesh(0.011) | subsurf(1)
+_cap = revolve(spline([(0.0,0.128),(0.034,0.123),(0.068,0.103),(0.092,0.068),(0.104,0.020),(0.106,0.0)],5)+[(0.115,-0.003),(0.118,-0.012),(0.117,-0.030),(0.110,-0.037),(0.090,-0.034),(0.088,0.030),(0.0,0.108)], segs=40) | scale(0.94,1.08,1) | rot(-10,0,0) | move(0,0,1.640)
+_mouth = tube(spline([(-0.024,-0.0945,1.553),(-0.012,-0.1005,1.547),(0,-0.1020,1.545),(0.012,-0.1005,1.547),(0.024,-0.0945,1.553)],4), 0.0028, segs=8)
+_belt = join(torus(0.147,0.015) | scale(1,0.745,1.3) | move(0,0,1.02), box(0.05,0.016,0.044) | bevel(all,0.004) | move(0,-0.122,1.02))
+_collar = torus(0.067,0.014) | scale(1,0.97,1.3) | move(0,0.012,1.425)
+_pack = box(0.25,0.13,0.34) | bevel(all, 0.045, segs=5) | move(0,0.178,1.20)
+_roll = cyl(0.052, 0.30, segs=28) | bevel(rim, 0.015, segs=3) | rot(0,90,0) | move(0,0.178,1.415)
+_strap = both(tube(spline([(0.085,0.125,1.32),(0.090,0.075,1.408),(0.098,0.0,1.420),(0.103,-0.078,1.362),(0.108,-0.121,1.26),(0.124,-0.100,1.13),(0.140,-0.02,1.07),(0.115,0.115,1.07)],5), 0.0125, segs=10))
+
+coverall = _suit | bind(p) | smooth(100) | mat("cloth", color="#c8643c", roughness=0.85)
+straps = _strap | bind(p, ["chest","spine"]) | mat("webbing", color="#3b3a36", roughness=0.8)
+belt = _belt | bind(p, ["spine","hips"]) | mat("webbing", color="#3b3a36", roughness=0.8)
+collar = _collar | bind(p, ["neck","chest"]) | mat("cloth_dark", color="#8f4326", roughness=0.85)
+pack = _pack | bind(p, "chest") | mat("canvas", color="#4e6b57", roughness=0.85)
+bedroll = _roll | bind(p, "chest") | mat("wool", color="#d9c69a", roughness=0.95)
+gloves = both(_glove) | bind(p) | mat("gloves", color="#3d4654", roughness=0.8)
+boots = both(_boot) | bind(p) | mat("boots", color="#5a3d2a", roughness=0.55)
+face = _skull | bind(p, ["head","neck"]) | smooth(120) | mat("skin", color="#c98f6c", roughness=0.55)
+cap = _cap | bind(p, "head") | mat("cap", color="#2d5d73", roughness=0.9)
+mouth = _mouth | bind(p, "head") | mat("lips", color="#7a4636", roughness=0.6)
+eyes = sphere(0.0115, segs=16, rings=10, at=[(0.034,-0.106,1.607),(-0.034,-0.106,1.607)]) | bind(p, "head") | mat("eye", color="#15120f", roughness=0.1)
+
+# The ground runs back under the feet at the speed of the walk.
+path = [box(0.9, 0.24, 0.05, at=(0, stride*(u+k)/4*1.0, -0.025)) for k in range(-12,13)] | bevel(vertical, 0.02) | mat("stone", color="#b9b3a6", roughness=0.9)
+camera((-2.3,-2.9,1.45), (0,0,0.84), fov=34)
+light("area", at=(-2.5,-3,3.6), look=(0,0,0.9), power=260, size=1.6)
+light("area", at=(3,1.5,2.5), look=(0,0,1), power=120, size=1.2, color="#cfe2ff")
+world(top="#8fb2cc", horizon="#e9e6dc", bottom="#a8a598")

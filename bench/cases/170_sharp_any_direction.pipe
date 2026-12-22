@@ -1,0 +1,7 @@
+# handmade case: sharp_any_direction; bevel(sharp) on a smooth solid takes the same width whichever way it stands, and on cones and pipes, as on an upright cylinder (#31; Sculta 2.872 for x and turned, 1.658 for the cone, 1.953 for the pipe)
+# check: all *
+x = cyl(1, 1, segs=24, axis=x) | bevel(sharp, 0.2)
+turned = cyl(1, 1, segs=24) | rot(30, 20, 0) | bevel(sharp, 0.2)
+cone1 = cone(1, 0.5, 1, segs=24) | bevel(sharp, 0.2)
+pipe1 = pipe(1, 0.5, 1, segs=24) | bevel(sharp, 0.2)
+half = cyl(1, 1, segs=24) | scale(0.5) | rot(0, 40, 0) | bevel(sharp, 0.1)

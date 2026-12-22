@@ -371,6 +371,8 @@ D V path(V o, V d, Random &rng) {
             } else {
                 d = unit(d * ratio + wh * (ratio * c - ct));
                 if (dot(d, ng) >= 0.f) break;
+                // Radiance scales by (incident IOR / transmitted IOR)^2.
+                beta = beta * sq(ratio);
                 if (front) beta = beta * m.base;
             }
             o = p + d * eps;
