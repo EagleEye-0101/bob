@@ -391,7 +391,7 @@ fn ring_verts(tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, loop_of: &Vec<
 /// left out (but for `src` and `dst`). Gives the distance of each vertex
 /// (NONE where none) and the half-edge each was reached by.
 #[inline(never)]
-fn bfs(lt: &Vec<[u32; 3]>, seam: &Vec<bool>, adj: &Vec<Vec<u32>>, src: u32, blocked: &Vec<bool>, dst: u32, multi: &Vec<bool>) -> (Vec<u32>, Vec<u32>) {
+fn bfs(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, adj: &Vec<Vec<u32>>, src: u32, blocked: &Vec<bool>, dst: u32, multi: &Vec<bool>) -> (Vec<u32>, Vec<u32>) {
     let n = adj.len();
     let mut dist: Vec<u32> = filled(n, NONE);
     let mut prev: Vec<u32> = filled(n, NONE);
@@ -414,7 +414,8 @@ fn bfs(lt: &Vec<[u32; 3]>, seam: &Vec<bool>, adj: &Vec<Vec<u32>>, src: u32, bloc
         let du = (*dist.at(u as usize));
         for hh in adj.at(u as usize) {
             let h = *hh as usize;
-            if !*seam.at(h) {
+            let g = (*tri0.at(h / 3)) as usize * 3 + h % 3;
+            if !*seam.at(g) {
                 let a = (*lt.at(h / 3))[h % 3];
                 let b = (*lt.at(h / 3))[(h % 3 + 1) % 3];
                 let y = if a == u { b } else { a };
@@ -531,8 +532,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
             for f in 0..nf {
                 let (i0, i1, i2) = ((*lt.at(f))[0], (*lt.at(f))[1], (*lt.at(f))[2]);
                 let (q0, q1, q2) = ((*tuv.at(i0 as usize)), (*tuv.at(i1 as usize)), (*tuv.at(i2 as usize)));
-                let a2 = (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
-                if !(a2 > rl(0.0)) {
+                if sliver(q0, q1, q2) {
                     flips += 1;
                 }
             }
@@ -576,7 +576,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
         // Closed: slit it along a path to the farthest vertex.
         let a = (*lt.at(0))[0];
         let none: Vec<bool> = Vec::new();
-        let (dist, prev) = bfs(&lt, seam, &adj, a, &none, NONE, &none);
+        let (dist, prev) = bfs(&lt, &tri0, seam, &adj, a, &none, NONE, &none);
         let mut b = a;
         let mut far = 0u32;
         for v in 0..nloc {
@@ -614,7 +614,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
                     w = *cand;
                 }
             }
-            let (_, pv) = bfs(&lt, seam, &adj, (*l0.at(0)), &boundary, w, &boundary);
+            let (_, pv) = bfs(&lt, &tri0, seam, &adj, (*l0.at(0)), &boundary, w, &boundary);
             let p = path_from(&lt, &pv, (*l0.at(0)), w);
             if let Some(p) = p {
                 for h in &p {
@@ -624,7 +624,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
             }
             // A thin piece can have no vertex between the borders: cross anyway.
             let empty: Vec<bool> = Vec::new();
-            let (_, pv) = bfs(&lt, seam, &adj, (*l0.at(0)), &empty, w, &empty);
+            let (_, pv) = bfs(&lt, &tri0, seam, &adj, (*l0.at(0)), &empty, w, &empty);
             let p = path_from(&lt, &pv, (*l0.at(0)), w);
             if let Some(p) = p {
                 for h in &p {
@@ -637,7 +637,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
     }
     // One border and a handle left: cut from the border through the deepest
     // point and back, which crosses the handle rather than hugging the border.
-    let (dist, prev) = bfs(&lt, seam, &adj, NONE, &boundary, NONE, &boundary);
+    let (dist, prev) = bfs(&lt, &tri0, seam, &adj, NONE, &boundary, NONE, &boundary);
     let mut b = NONE;
     let mut far = 0u32;
     for v in 0..nloc {
@@ -657,7 +657,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
         let (x, y) = ((*lt.at(h / 3))[h % 3], (*lt.at(h / 3))[(h % 3 + 1) % 3]);
         a = if y == a { x } else { y };
     }
-    let (_, pv) = bfs(&lt, seam, &adj, a, &boundary, b, &boundary);
+    let (_, pv) = bfs(&lt, &tri0, seam, &adj, a, &boundary, b, &boundary);
     let p1 = path_from(&lt, &pv, a, b);
     if let Some(p1) = p1 {
         let mut blocked: Vec<bool> = filled(nloc, false);
@@ -671,7 +671,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
                 (*blocked.at_mut(y as usize)) = true;
             }
         }
-        let (dist2, pv2) = bfs(&lt, seam, &adj, b, &blocked, NONE, &blocked);
+        let (dist2, pv2) = bfs(&lt, &tri0, seam, &adj, b, &blocked, NONE, &blocked);
         let mut a2 = NONE;
         let mut best = NONE;
         for v in 0..nloc {
@@ -794,7 +794,7 @@ fn split_in_half(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut 
         let u = (*ring.at(i));
         let w = (*ring.at(j));
         if u != w {
-            let (_, pv) = bfs(&lt, seam, &adj, u, &boundary, w, &boundary);
+            let (_, pv) = bfs(&lt, &tri0, seam, &adj, u, &boundary, w, &boundary);
             let p = path_from(&lt, &pv, u, w);
             if let Some(p) = p {
                 for h in &p {
@@ -899,8 +899,7 @@ fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>, i0: usize, i1: usize
     for t in 0..nf {
         let c = *lt.at(t);
         let (q0, q1, q2) = ((*uvs.at(c[0] as usize)), (*uvs.at(c[1] as usize)), (*uvs.at(c[2] as usize)));
-        let a2 = (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
-        if !(a2 > rl(0.0)) {
+        if sliver(q0, q1, q2) {
             flips += 1;
         }
     }
@@ -993,6 +992,17 @@ fn dotv(a: &Vec<Real>, b: &Vec<Real>) -> Real {
         s += (*a.at(i)) * (*b.at(i));
     }
     s
+}
+
+/// Whether a UV triangle is too thin to keep: its area is not a millionth of
+/// its longest edge squared, which no conformal map of a sane triangle is, and
+/// which a collapsed one is. It also keeps the area above what f32 export can
+/// still tell from zero.
+#[inline(never)]
+fn sliver(q0: V3, q1: V3, q2: V3) -> bool {
+    let a2 = (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
+    let e2 = fmax(fmax(q1.sub(q0).len2(), q2.sub(q1).len2()), q0.sub(q2).len2());
+    !(a2 > e2 * rl(1e-6))
 }
 
 /// The area of triangle `t`.
