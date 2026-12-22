@@ -32,7 +32,7 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
     for t in 0..nt {
         let c = *ts.at(t);
         let n = (*vs.at(c[1] as usize)).sub(*vs.at(c[0] as usize)).cross((*vs.at(c[2] as usize)).sub(*vs.at(c[0] as usize)));
-        if n.len2() > 0.0 {
+        if n.len2() > rl(0.0) {
             (*active.at_mut(t)) = true;
             (*norm.at_mut(t)) = n.norm();
         }
@@ -537,7 +537,7 @@ fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>) -> Result<Vec<V3>, S
             p1 = *r as usize;
         }
     }
-    if p1 == p0 || !(far > 0.0) {
+    if p1 == p0 || !(far > rl(0.0)) {
         return Err(st("unwrap: a piece is too small to lay flat"));
     }
     let d = far.sqrt();
@@ -551,7 +551,7 @@ fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>) -> Result<Vec<V3>, S
         let x1 = e1.len();
         let x2 = e2.dot(e1) / x1;
         let y2 = (e2.len2() - x2 * x2).sqrt();
-        if !(x1 > 0.0) || !(y2 > 0.0) {
+        if !(x1 > rl(0.0)) || !(y2 > rl(0.0)) {
             return Err(st("unwrap: a triangle has no area"));
         }
         geo.put([x1, x2, y2, x1 * y2 * 0.5]);
@@ -573,7 +573,7 @@ fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>) -> Result<Vec<V3>, S
         *v = *v * rl(-1.0);
     }
     let bb = dotv(&b, &b);
-    if !(bb > 0.0) {
+    if !(bb > rl(0.0)) {
         return Err(st("unwrap: a piece is too small to lay flat"));
     }
     let mut x: Vec<Real> = filled(var.len(), rl(0.0));
@@ -585,7 +585,7 @@ fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>) -> Result<Vec<V3>, S
     while it < 4000 && rs > bb * 1e-20 && go {
         let ap = apply_a(&p, &pin, &var, lt, &geo);
         let pap = dotv(&p, &ap);
-        if pap > 0.0 {
+        if pap > rl(0.0) {
             let alpha = rs / pap;
             for j in 0..x.len() {
                 (*x.at_mut(j)) += alpha * (*p.at(j));
@@ -617,7 +617,7 @@ fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>) -> Result<Vec<V3>, S
         let c = *lt.at(t);
         let (q0, q1, q2) = ((*uvs.at(c[0] as usize)), (*uvs.at(c[1] as usize)), (*uvs.at(c[2] as usize)));
         let a2 = (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
-        if !(a2 > 0.0) {
+        if !(a2 > rl(0.0)) {
             return Err(st("unwrap: the map folds; try a smaller angle"));
         }
     }
@@ -719,7 +719,7 @@ fn pack(boxes: &Vec<[Real; 4]>, margin: Real) -> (Vec<V3>, Real) {
         i -= 1;
         let s = (*ord.at(i));
         let b = (*boxes.at(s));
-        if x > 0.0 && x + b[2] > 1.0 {
+        if x > rl(0.0) && x + b[2] > rl(1.0) {
             x = rl(0.0);
             y += row + margin;
             row = rl(0.0);
