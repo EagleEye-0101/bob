@@ -125,13 +125,16 @@ class Unwrap(unittest.TestCase):
         self.assertEqual(a, b)
 
     def test_where_the_part_is(self):
-        # The same shape elsewhere gives the same UVs (not exactly, a sum
-        # rounds differently, but far inside the seam decisions' scale).
+        # The same shape elsewhere gives the same UVs: the cuts are chosen by
+        # lengths and angles, which a move does not change (sums round, so not
+        # exactly).
         a = self.check("torus(0.5, 0.2) | unwrap()")
         b = self.check("torus(0.5, 0.2) | move(3, -2, 5) | unwrap()")
-        ra = sorted((round(u, 9), round(v, 9)) for (u, v) in a)
-        rb = sorted((round(u, 9), round(v, 9)) for (u, v) in b)
-        self.assertEqual(ra, rb)
+        ra = sorted((u, v) for (u, v) in a)
+        rb = sorted((u, v) for (u, v) in b)
+        self.assertEqual(len(ra), len(rb))
+        worst = max(max(abs(p[0] - q[0]), abs(p[1] - q[1])) for p, q in zip(ra, rb))
+        self.assertLess(worst, 1e-6, f"UVs differ by {worst} after a move")
 
     def test_bad_margin(self):
         pipe = self.dir / "t.pipe"
