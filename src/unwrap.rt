@@ -578,7 +578,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
         let none: Vec<bool> = Vec::new();
         let (dist, prev) = bfs(&lt, seam, &adj, a, &none, NONE, &none);
         let mut b = a;
-        let mut far = NONE;
+        let mut far = 0u32;
         for v in 0..nloc {
             if (*dist.at(v)) != NONE && (*dist.at(v)) > far {
                 far = (*dist.at(v));
@@ -639,7 +639,7 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
     // point and back, which crosses the handle rather than hugging the border.
     let (dist, prev) = bfs(&lt, seam, &adj, NONE, &boundary, NONE, &boundary);
     let mut b = NONE;
-    let mut far = NONE;
+    let mut far = 0u32;
     for v in 0..nloc {
         if (*dist.at(v)) != NONE && (*dist.at(v)) > far {
             far = (*dist.at(v));
@@ -865,7 +865,7 @@ fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>, i0: usize, i1: usize
     let mut it = 0;
     let mut go = true;
     while it < 4000 && rs > bb * 1e-20 && go {
-        let ap = apply_a(&p, lt, &geo, &var);
+        let ap = apply_a(&p, lt, &geo, &var, n);
         let pap = dotv(&p, &ap);
         if pap > rl(0.0) {
             let alpha = rs / pap;
@@ -909,8 +909,8 @@ fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>, i0: usize, i1: usize
 
 /// A x for the free unknowns, x held as the full (u, v) of every vertex.
 #[inline(never)]
-fn apply_a(x: &Vec<Real>, lt: &Vec<[u32; 3]>, geo: &Vec<[Real; 4]>, var: &Vec<u32>) -> Vec<Real> {
-    let n2 = lt.len().times(2);
+fn apply_a(x: &Vec<Real>, lt: &Vec<[u32; 3]>, geo: &Vec<[Real; 4]>, var: &Vec<u32>, n: usize) -> Vec<Real> {
+    let n2 = n.times(2);
     let mut full: Vec<Real> = filled(n2, rl(0.0));
     for j in 0..x.len() {
         let i = (*var.at(j)) as usize;
