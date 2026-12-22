@@ -22,19 +22,31 @@ Usage:
   fuzz.py show SEED               print the script for one seed
 Exit status is nonzero if any case fails (run) or any repro passes/fails (check, see --expect).
 """
-import argparse, copy, json, math, os, random, re, resource, struct, subprocess, sys, tempfile
+import argparse, copy, json, math, os, random, re, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+try:
+    import resource  # POSIX only: caps a runaway engine's memory
+except ImportError:
+    resource = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BOB = os.environ.get("BOB", os.path.join(HERE, "..", "bazel-bin", "bob"))
 SCULTA = os.environ.get("SCULTA", "/home/user/ext/sculta/target/release/sculta")
+# Without Sculta the checks against it are skipped; the rest (watertightness,
+# boolean identities, translation and rotation invariance, crashes) still run.
+HAVE_SCULTA = bool(shutil.which(SCULTA) or os.path.isfile(SCULTA))
 TIMEOUT = float(os.environ.get("FUZZ_TIMEOUT", "10"))
 MEM_LIMIT = int(os.environ.get("FUZZ_MEM_MB", "800")) << 20
 
 
 def _limit():
     # Runaway booleans can allocate gigabytes; cap each engine process.
-    resource.setrlimit(resource.RLIMIT_AS, (MEM_LIMIT, MEM_LIMIT))
+    if resource is not None:
+        resource.setrlimit(resource.RLIMIT_AS, (MEM_LIMIT, MEM_LIMIT))
+
+
+# preexec_fn is POSIX-only; Windows rejects anything but None.
+LIMIT = {"preexec_fn": _limit} if resource is not None else {}
 
 VOL_TOL_SCULTA = 0.01   # relative, vs reference engine
 VOL_TOL_IDENT = 1e-5    # relative to vol(A)+vol(B)
@@ -332,7 +344,7 @@ def run_engine(binary, path):
     try:
         # Bob's --full keeps every number exact, for the invariance checks.
         p = subprocess.run([binary, "eval", "--full" if binary == BOB else "--json", path], capture_output=True,
-                           text=True, timeout=TIMEOUT, preexec_fn=_limit)
+                           text=True, timeout=TIMEOUT, **LIMIT)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timeout", "crash": True}
     except OSError as e:
@@ -352,7 +364,7 @@ def run_script(src, sculta=True, bob=True):
         path = f.name
     try:
         b = run_engine(BOB, path) if bob else None
-        s = run_engine(SCULTA, path) if sculta else None
+        s = run_engine(SCULTA, path) if sculta and HAVE_SCULTA else None
         # Sculta aborts the whole script on an empty boolean result (or other
         # per-line invariant errors); drop that line and retry so the other
         # parts can still be compared.
@@ -403,7 +415,8 @@ def check(b, s, only=None, loose=()):
 
     if not b.get("ok"):
         # Bob failing where Sculta succeeds (or Bob crashing outright) is a bug.
-        if b.get("crash") or (s and s.get("ok")):
+        # With no Sculta to compare against, any Bob failure counts.
+        if b.get("crash") or (s is None and not HAVE_SCULTA) or (s and s.get("ok")):
             if want("crash", "*"):
                 fails.append(("crash", "*", str(b.get("error"))[:200]))
         return fails
@@ -487,7 +500,7 @@ def loose_parts(case):
 
 def evaluate(case, only=None):
     b, s = run_script(render(case), sculta=case["scale"] == 1.0)
-    if case["scale"] != 1.0:
+    if case["scale"] != 1.0 and HAVE_SCULTA:
         # Bob is checked at the case's scale, Sculta at 1 with its volumes scaled to match:
         # Sculta's bevel has absolute tolerances, so at scale 1e-3 it changes shape (a
         # bevel(top_rim, 1e-4) on a 5-sided cylinder takes 11% of it, against 1.4% at
@@ -670,7 +683,7 @@ def check_cli(src, how, ok=False):
     if how == "render":
         cmd[2:2] = ["--render", path + ".png"]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=_limit)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, **LIMIT)
         out = (p.returncode, (p.stderr + p.stdout).strip()[-200:])
     except subprocess.TimeoutExpired:
         out = ("timeout", "")
@@ -690,7 +703,7 @@ def check_warns(src, want):
         path = f.name
     try:
         p = subprocess.run([BOB, "eval", "--json", path], capture_output=True, text=True, timeout=TIMEOUT,
-                           preexec_fn=_limit)
+                           **LIMIT)
         try:
             warns = json.loads(p.stdout).get("warnings", [])
         except ValueError:
@@ -717,7 +730,7 @@ def check_glb_tree(src, want):
         open(sf, "w").write(src)
         try:
             p = subprocess.run([BOB, "eval", "--scene", "--out", gf, sf], capture_output=True, text=True,
-                               timeout=TIMEOUT, preexec_fn=_limit)
+                               timeout=TIMEOUT, **LIMIT)
         except subprocess.TimeoutExpired:
             return [("glb", want, "timeout")]
         if p.returncode != 0 or not os.path.exists(gf):
@@ -764,7 +777,7 @@ def check_y4m(src, size):
         path = os.path.join(d, "a.pipe")
         open(path, "w").write(src)
         try:
-            p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=_limit)
+            p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, **LIMIT)
         except subprocess.TimeoutExpired:
             return [("y4m", str(size), "timeout")]
         got = os.path.getsize(path + ".y4m") if os.path.exists(path + ".y4m") else -1
@@ -780,7 +793,7 @@ def check_luma(src, spec):
         path = os.path.join(d, "a.pipe")
         open(path, "w").write(src)
         try:
-            p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, preexec_fn=_limit)
+            p = subprocess.run([BOB, "render", "-q", "--out", path + ".y4m", path], capture_output=True, text=True, timeout=TIMEOUT, **LIMIT)
         except subprocess.TimeoutExpired:
             return [("luma", spec, "timeout")]
         raw = open(path + ".y4m", "rb").read() if os.path.exists(path + ".y4m") else b""
@@ -803,7 +816,7 @@ def check_normals(src):
         path = f.name
     try:
         p = subprocess.run([BOB, "eval", "--out", path + ".glb", path], capture_output=True, timeout=TIMEOUT,
-                           preexec_fn=_limit)
+                           **LIMIT)
         if p.returncode != 0:
             return [("normals", "*", f"exit {p.returncode}")]
         d = open(path + ".glb", "rb").read()
@@ -929,6 +942,8 @@ def signature(case, fail):
             else:
                 ops.add(n["op"])
     pk = fail[1].split("_")[0]
+    if pk == "*":  # a crash anywhere: not a name, and * is not a legal file name
+        pk = "any"
     return f"{fail[0]}-{pk}-{'+'.join(sorted(ops)) or 'none'}-{'+'.join(sorted(leaves))}"
 
 
@@ -955,6 +970,8 @@ def main():
     sh = sub.add_parser("show")
     sh.add_argument("seed", type=int)
     args = ap.parse_args()
+    if not HAVE_SCULTA:
+        print("sculta not found: skipping the checks against it", file=sys.stderr)
 
     if args.cmd == "show":
         case = Gen(args.seed).case()

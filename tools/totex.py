@@ -7,6 +7,7 @@ for mat(texture=, rough_tex=, bump_tex=).
 Colour photos are sRGB and get decoded to linear light; pass --linear for data maps
 (roughness, bump/height) so their values pass through unchanged. --max caps the longer side.
 """
+import array
 import math
 import re
 import sys
@@ -73,14 +74,38 @@ def rgbe_rows(im, lut):
             yield [c[y * w:(y + 1) * w] for c in channels]
 
 
+def rgb8(im):
+    """The image as 8-bit RGB. Deeper data (16-bit PNGs and the like) is scaled down, not
+    clipped: convert("RGB") turns every value over 255 into white."""
+    if im.mode == "F":
+        vals = array.array("f", im.tobytes())
+        hi = max(vals, default=0.0)
+        scale = 255 / hi if hi > 1 else 255
+        im = Image.frombytes("L", im.size, bytes(min(255, max(0, round(v * scale))) for v in vals))
+    elif im.mode.startswith("I"):
+        vals = array.array("I", im.convert("I").tobytes())
+        hi = max(vals, default=0)
+        if hi > 65535:
+            im = Image.frombytes("L", im.size, bytes(v * 255 // hi for v in vals))
+        else:
+            im = Image.frombytes("L", im.size, bytes(v >> 8 for v in vals))
+    return im.convert("RGB")
+
+
 def main(a):
     if len(a) < 2:
         sys.exit(__doc__)
     cap = int(a[a.index("--max") + 1]) if "--max" in a else 1024
-    im = Image.open(a[0]).convert("RGB")
+    im = rgb8(Image.open(a[0]))
     s = min(1.0, cap / max(im.size))
     if s < 1:
         im = im.resize((max(8, round(im.width * s)), max(8, round(im.height * s))), Image.LANCZOS)
+    w, h = im.size
+    if w > 32767:
+        sys.exit("totex: the image is %d pixels wide; a Radiance scanline holds at most 32767. Lower --max." % w)
+    if w < 8 or h < 2:
+        # Bob needs 2 pixels on each side; Radiance run-length scanlines need 8 pixels of width.
+        im = im.resize((max(8, w), max(2, h)), Image.LANCZOS)
     w, h = im.size
     lut = [v / 255 if "--linear" in a else ((v / 255) / 12.92 if v <= 10 else ((v / 255 + 0.055) / 1.055) ** 2.4) for v in range(256)]
     out = bytearray(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y %d +X %d\n" % (h, w))

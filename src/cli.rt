@@ -5,12 +5,12 @@ use std::io::Read;
 use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
-use crate::text::{find, is, st, Fixed, Piece, Quoted, Sep};
+use crate::text::{find, is, parse_i64, parse_usize, st, Fixed, Piece, Quoted, Sep};
 use crate::{export, render};
 use crate::conv::{Strict, ToF64, ToUsize};
-use crate::at::{At, AtMut, StrSpan};
+use crate::at::cold::{At, AtMut, StrSpan};
 
-const VERSION: &str = "1.0.1";
+const VERSION: &str = "1.0.3";
 
 #[derive(Drop)]
 struct Opts {
@@ -108,6 +108,13 @@ fn say(s: &str) {
     }
 }
 
+/// `say`, taking the text: the one drop is here rather than at every call.
+#[unconfined]
+#[inline(never)]
+fn say_s(s: String) {
+    say(&s);
+}
+
 /// Writes `error: ` and the message to standard error, as `eprintln!` would.
 #[unconfined]
 #[inline(never)]
@@ -176,7 +183,7 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
                 i += 1;
             }
             "--spp" | "--frames" | "--fps" => {
-                let n = next(i)?.parse::<usize>().map_err(|_| cat!(a, " needs a number"))?;
+                let n = parse_usize(&next(i)?).ok_or_else(|| cat!(a, " needs a number"))?;
                 match a {
                     "--spp" => o.spp = n,
                     _ if n == 0 => return Err(cat!(a, " must be at least 1")),
@@ -187,14 +194,17 @@ fn parse_opts(args: &Vec<String>, start: usize) -> Result<Opts, String> {
             }
             "--size" => {
                 let v = next(i)?;
-                let parts: Vec<&str> = v.split('x').collect();
-                if parts.len() == 2 {
-                    let w = parts[0].parse::<usize>().map_err(|_| st("bad --size"))?;
-                    let h = parts[1].parse::<usize>().map_err(|_| st("bad --size"))?;
-                    o.size = (w, h);
-                } else {
-                    let w = v.parse::<usize>().map_err(|_| st("bad --size"))?;
-                    o.size = (w, w);
+                match find(&v, "x", 0) {
+                    Some(at) if find(&v, "x", at.plus(1)).is_none() => {
+                        let w = parse_usize(v.as_str().span(0, at)).ok_or_else(|| st("bad --size"))?;
+                        let h = parse_usize(v.as_str().span(at.plus(1), v.len())).ok_or_else(|| st("bad --size"))?;
+                        o.size = (w, h);
+                    }
+                    Some(_) => return Err(st("bad --size")),
+                    None => {
+                        let w = parse_usize(&v).ok_or_else(|| st("bad --size"))?;
+                        o.size = (w, w);
+                    }
                 }
                 i += 1;
             }
@@ -552,7 +562,7 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
         }
     }
     if n > 1 && !o.quiet && !o.json {
-        say(&cat!("frame ", k.plus(1), '/', n, '\n'));
+        say_s(cat!("frame ", k.plus(1), '/', n, '\n'));
     }
     Ok(st(&img.stats))
 }
@@ -571,7 +581,7 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
     if let Err(e) = res {
         if o.json {
             let ms = if o.full { cat!(",\"elapsed_ms\":", Jn(rl(t_eval))) } else { String::new() };
-            say(&cat!('{', tag, "\"ok\":false,\"error\":", Quoted(&e, true), &ms, "}\n"));
+            say_s(cat!('{', tag, "\"ok\":false,\"error\":", Quoted(&e, true), &ms, "}\n"));
         } else {
             complain(&e);
         }
@@ -646,20 +656,20 @@ fn cmd_eval(o: &Opts, src: &Result<String, String>, tag: &str) -> Result<(), Str
         let head = if o.full { cat!(Jn(rl(total)), ",\"eval_ms\":", Jn(rl(t_eval))) } else { cat!(Fixed(rl(total), 0)) };
         let lights = if o.full || !sc.lights.is_empty() { cat!(",\"lights\":", sc.lights.len()) } else { String::new() };
         let rs = if render_stats.is_empty() && !o.full { String::new() } else { cat!(",\"render\":", Quoted(&render_stats, true)) };
-        say(&cat!('{', tag, "\"ok\":true,\"elapsed_ms\":", &head, ",\"parts\":{", pj, "}", &lights, &list("warnings", &warns), &list("log", &sc.log), &list("written", &written), &rs, "}\n"));
+        say_s(cat!('{', tag, "\"ok\":true,\"elapsed_ms\":", &head, ",\"parts\":{", pj, "}", &lights, &list("warnings", &warns), &list("log", &sc.log), &list("written", &written), &rs, "}\n"));
     } else {
         for w in &warns {
             complain_as("warning: ", w);
         }
-        say(&cat!("OK [", Fixed(rl(total), 2), "ms] parts=", sc.parts.len(), '\n', pt));
+        say_s(cat!("OK [", Fixed(rl(total), 2), "ms] parts=", sc.parts.len(), '\n', pt));
         for l in &sc.log {
-            say(&cat!(l, '\n'));
+            say_s(cat!(l, '\n'));
         }
         if !render_stats.is_empty() {
-            say(&cat!(render_stats, '\n'));
+            say_s(cat!(render_stats, '\n'));
         }
         for w in &written {
-            say(&cat!("wrote ", w, '\n'));
+            say_s(cat!("wrote ", w, '\n'));
         }
     }
     Ok(())
@@ -715,7 +725,7 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
                 i += 1;
             }
         } else {
-            let text = String::from_utf8_lossy(&data).to_string();
+            let text = String::from_utf8_lossy(&data);
             let mut f = Vec::new();
             for line in text.lines() {
                 let w: Vec<&str> = line.split_whitespace().collect();
@@ -728,13 +738,12 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
                         f.push(m.add_vert(v3(xs[0], xs[1], xs[2])));
                     }
                 } else if w[0].starts_with("endloop") {
-                    m.faces.push(f.clone());
-                    f.clear();
+                    m.faces.push(std::mem::take(&mut f));
                 }
             }
         }
     } else if is_obj(path) {
-        let text = String::from_utf8_lossy(&data).to_string();
+        let text = String::from_utf8_lossy(&data);
         for line in text.lines() {
             let w: Vec<&str> = line.split_whitespace().collect();
             if w.len() < 2 {
@@ -752,7 +761,7 @@ fn load_mesh(path: &str) -> Result<Mesh, String> {
                         Some(p) => &tok[..p],
                         None => tok,
                     };
-                    if let Ok(i) = first.parse::<i64>() {
+                    if let Some(i) = parse_i64(first) {
                         let idx = if i < 0 { m.verts.len() as i64 + i } else { i - 1 };
                         if idx >= 0 && idx <= u32::MAX as i64 {
                             f.push(idx as u32);
@@ -884,7 +893,7 @@ fn cmd_run(mut o: Opts) -> Result<(), String> {
                 }
                 ok = false;
                 if !e.is_empty() {
-                    say(&cat!('{', tag, "\"ok\":false,\"error\":", Quoted(&e, true), "}\n"));
+                    say_s(cat!('{', tag, "\"ok\":false,\"error\":", Quoted(&e, true), "}\n"));
                 }
             }
             k += 1;
@@ -897,7 +906,7 @@ fn cmd_run(mut o: Opts) -> Result<(), String> {
 fn real_main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        say(&cat!(usage(), '\n'));
+        say_s(cat!(usage(), '\n'));
         return Ok(());
     }
     match args[1].as_str() {
@@ -914,11 +923,11 @@ fn real_main() -> Result<(), String> {
             if out.is_empty() {
                 return Err(cat!("no spec topic '", t, "' (see `bob spec`)"));
             }
-            say(&cat!(out, '\n'));
+            say_s(cat!(out, '\n'));
             Ok(())
         }
         "version" | "--version" | "-V" => {
-            say(&cat!("bob ", VERSION, '\n'));
+            say_s(cat!("bob ", VERSION, '\n'));
             Ok(())
         }
         "inspect" => {
@@ -927,11 +936,11 @@ fn real_main() -> Result<(), String> {
             }
             let m = load_mesh(&args[2])?;
             let (_, t) = part_json(&args[2], &m, false);
-            say(&cat!(t, '\n'));
+            say_s(cat!(t, '\n'));
             Ok(())
         }
         "help" | "--help" | "-h" => {
-            say(&cat!(usage(), '\n'));
+            say_s(cat!(usage(), '\n'));
             Ok(())
         }
         other => Err(cat!("unknown command '", other, "'\n", usage())),

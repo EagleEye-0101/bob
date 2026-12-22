@@ -8,7 +8,7 @@ use crate::csg::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::ops;
-use crate::text::{bool_word, find, has, is, st, Fixed};
+use crate::text::{bool_word, find, has, is, lower, st, Fixed};
 
 // ------------------------------------------------------------------ lexer
 
@@ -1955,7 +1955,7 @@ impl Interp {
                 let iv = self.eval(i)?;
                 match (av, iv) {
                     (Value::List(xs), Value::Num(n)) => {
-                        let mut k = n.to_i64() as i64;
+                        let mut k = n.to_i64_in() as i64;
                         if k < 0 {
                             k += xs.len() as i64;
                         }
@@ -2157,7 +2157,7 @@ impl Interp {
             }
             "units" | "unit" => {
                 let u = a.word(0, "unit", "m");
-                if !has_pair(UNITS, u.trim().to_ascii_lowercase().as_str(), "") {
+                if !has_pair(UNITS, lower(u.trim()).as_str(), "") {
                     return Err(cat!("units: unknown unit '", u, "' (valid: m, cm, mm, um, in, ft)"));
                 }
                 self.scene.units = u;
@@ -2813,7 +2813,7 @@ fn tex_arg(a: &Args, name: &str, tex: &mut Vec<String>, old: u8) -> u8 {
 /// Named material presets, applied before explicit parameters.
 /// Sets up the preset that `name` names; false when it names none.
 fn preset(m: &mut Material, name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
+    let n = lower(name);
     if has(&n, "steel") || has(&n, "chrome") || has(&n, "aluminum") || has(&n, "aluminium") || has(&n, "metal") {
         let al = has(&n, "aluminum") || has(&n, "aluminium");
         m.metallic = rl(1.0);
@@ -3149,7 +3149,7 @@ fn math_fn(name: &str, a: &Args) -> Result<Option<Value>, String> {
                 let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
                 x ^ (x >> 31)
             };
-            rl((mix((i + 0.0).get().to_bits() ^ mix((sd + 0.0).get().to_bits())) >> 11).f64()) * (rl(1.0) / 9007199254740992.0)
+            rl((mix((i + 0.0).get().to_bits() ^ mix((sd + 0.0).get().to_bits())) >> 11).f64_in()) * (rl(1.0) / 9007199254740992.0)
         }
         "int" => f1(a)?.trunc(),
         "float" => f1(a)?,

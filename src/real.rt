@@ -117,14 +117,25 @@ impl Real {
     }
     /// Rounds toward zero and saturates at +-2^62, so a lattice cell plus a small offset
     /// can't overflow however far out the point is; a NaN gives 0.
-    #[inline(always)]
+    /// Out of line, as `to_usize` is: inlined, each saturating cast costs some 40 bytes.
+    #[inline(never)]
     pub fn to_i64(self) -> i64 {
+        self.to_i64_in()
+    }
+    /// `to_i64`, inlined, for hot loops (the path tracer's shaders, the booleans, grids).
+    #[inline(always)]
+    pub fn to_i64_in(self) -> i64 {
         let x = if self.0 > 4.6e18 { 4.6e18 } else if self.0 < -4.6e18 { -4.6e18 } else { self.0 };
         std::num::casts::FloatCast::cast(x)
     }
     /// Rounds toward zero and saturates at 0 and `usize::MAX`; a NaN gives 0.
-    #[inline(always)]
+    #[inline(never)]
     pub fn to_usize(self) -> usize {
+        self.to_usize_in()
+    }
+    /// `to_usize`, inlined, for hot loops (the path tracer, the booleans).
+    #[inline(always)]
+    pub fn to_usize_in(self) -> usize {
         std::num::casts::FloatCast::cast(self.0)
     }
     #[inline(always)]

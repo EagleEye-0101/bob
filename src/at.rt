@@ -103,3 +103,80 @@ checked_mut! { Vec<T>, [T]; [T; N], [T, const N: usize] }
 fn out_of_range() -> ! {
     panic!("index out of range")
 }
+
+/// The same checked indexing, out of line, for code outside the hot loops (the command line, the
+/// number printer, the modeling operators): inlined, each check and its panic cost more bytes
+/// than a call.
+pub mod cold {
+    pub trait At<T> {
+        fn at(&self, i: usize) -> &T;
+    }
+
+    pub trait AtMut<T> {
+        fn at_mut(&mut self, i: usize) -> &mut T;
+    }
+
+    pub trait Span<T> {
+        fn span(&self, lo: usize, hi: usize) -> &[T];
+    }
+
+    pub trait StrSpan {
+        fn span(&self, lo: usize, hi: usize) -> &str;
+    }
+
+    impl<T> At<T> for Vec<T> {
+        #[inline(never)]
+        fn at(&self, i: usize) -> &T {
+            super::At::at(self, i)
+        }
+    }
+
+    impl<T, const N: usize> At<T> for [T; N] {
+        #[inline(never)]
+        fn at(&self, i: usize) -> &T {
+            super::At::at(self, i)
+        }
+    }
+
+    impl<'a, T> At<T> for &'a [T] {
+        #[inline(never)]
+        fn at(&self, i: usize) -> &T {
+            super::At::at(self, i)
+        }
+    }
+
+    impl<T> AtMut<T> for Vec<T> {
+        #[inline(never)]
+        fn at_mut(&mut self, i: usize) -> &mut T {
+            super::AtMut::at_mut(self, i)
+        }
+    }
+
+    impl<T, const N: usize> AtMut<T> for [T; N] {
+        #[inline(never)]
+        fn at_mut(&mut self, i: usize) -> &mut T {
+            super::AtMut::at_mut(self, i)
+        }
+    }
+
+    impl<T> Span<T> for Vec<T> {
+        #[inline(never)]
+        fn span(&self, lo: usize, hi: usize) -> &[T] {
+            super::Span::span(self, lo, hi)
+        }
+    }
+
+    impl<'a, T> Span<T> for &'a [T] {
+        #[inline(never)]
+        fn span(&self, lo: usize, hi: usize) -> &[T] {
+            super::Span::span(self, lo, hi)
+        }
+    }
+
+    impl<'a> StrSpan for &'a str {
+        #[inline(never)]
+        fn span(&self, lo: usize, hi: usize) -> &str {
+            super::StrSpan::span(self, lo, hi)
+        }
+    }
+}

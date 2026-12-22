@@ -158,6 +158,33 @@ class CheckGlbTest(unittest.TestCase):
         errs, _ = self.check_bytes(glb(doc, POS))
         self.assertTrue(any('meshes must be an array' in e for e in errs))
 
+    def test_huge_number_is_reported_not_raised(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['nodes'][0]['translation'] = [10 ** 400, 0, 0]
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertTrue(any('translation' in e for e in errs))
+
+    def test_unhashable_accessor_type_is_reported_not_raised(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['accessors'][0]['type'] = [0, 0, 0]
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertTrue(any('componentType/type' in e for e in errs))
+
+    def test_unhashable_index_component_type_is_reported_not_raised(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['accessors'].append({'bufferView': 0, 'componentType': [5123], 'count': 3, 'type': 'SCALAR'})
+        doc['meshes'][0]['primitives'][0]['indices'] = 1
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertTrue(any('indices accessor' in e for e in errs))
+
+    def test_huge_buffer_view_offset_is_reported_not_raised(self):
+        doc = json.loads(json.dumps(MINIMAL))
+        doc['buffers'][0]['byteLength'] = 10 ** 20
+        doc['bufferViews'][0]['byteOffset'] = 10 ** 20
+        errs, _ = self.check_bytes(glb(doc, POS))
+        self.assertTrue(any('bufferView' in e for e in errs))
+        self.assertTrue(any('past the end of the BIN chunk' in e for e in errs))
+
     def test_sparse_accessor_with_buffer_view_is_rejected(self):
         doc = json.loads(json.dumps(MINIMAL))
         doc['accessors'][0]['sparse'] = {

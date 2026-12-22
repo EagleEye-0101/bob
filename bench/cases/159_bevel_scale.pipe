@@ -1,0 +1,6 @@
+# check: all *
+# At 5 micrometres thickness, top_rim must still leave the bottom alone.
+# Scale back up after the cut to compare the volumes at ordinary size.
+plate = box(0.00005,0.00005,0.000005) | bevel(top_rim,0.000002) | scale(20000)
+# The short edge still limits the vertical chamfer to half its length.
+bar = box(0.000005,0.00005,0.00005) | bevel(vertical,0.000006) | scale(20000)

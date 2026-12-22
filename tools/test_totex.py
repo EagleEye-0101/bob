@@ -1,10 +1,14 @@
 """Run with python tools/test_totex.py. Only Pillow and the stdlib are needed."""
 import math
+import os
+import re
+import struct
+import tempfile
 import unittest
 
 from PIL import Image
 
-from totex import rgbe_rows, rle
+from totex import main, rgbe_rows, rgb8, rle
 
 
 class TextureTests(unittest.TestCase):
@@ -52,6 +56,67 @@ class TextureTests(unittest.TestCase):
         self.assertEqual(len(rows), 257)
         self.assertEqual([ch[-1] for ch in rows[255]], [128, 0, 0, 129])
         self.assertEqual([ch[-1] for ch in rows[256]], [0, 0, 128, 129])
+
+    def test_deep_images_scale_down_instead_of_clipping(self):
+        # A 16-bit grayscale map: 65535 -> white, 1000 -> 1000 >> 8 (Pillow's convert("RGB")
+        # would clip both to white).
+        im = Image.new("I;16", (3, 1))
+        im.putdata([0, 1000, 65535])
+        self.assertEqual(list(rgb8(im).getdata()), [(0, 0, 0), (3, 3, 3), (255, 255, 255)])
+        # 32-bit values over 65535 are scaled by the image's peak.
+        im = Image.new("I", (2, 1))
+        im.putdata([0, 100000])
+        self.assertEqual(list(rgb8(im).getdata()), [(0, 0, 0), (255, 255, 255)])
+        # Floats: 0..1 maps to 0..255.
+        im = Image.new("F", (2, 1))
+        im.putdata([0.0, 1.0])
+        self.assertEqual(list(rgb8(im).getdata()), [(0, 0, 0), (255, 255, 255)])
+
+    def convert(self, im, *args):
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "in.png"), os.path.join(d, "out.hdr")
+            im.save(src)
+            main([src, out, *args])
+            with open(out, "rb") as f:
+                data = f.read()
+        head = re.match(rb"#\?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y (\d+) \+X (\d+)\n", data)
+        self.assertIsNotNone(head)
+        h, w = int(head.group(1)), int(head.group(2))
+        return w, h, data[head.end():]
+
+    def test_main_writes_readable_scanlines(self):
+        w, h, body = self.convert(Image.new("RGB", (100, 50), (200, 100, 50)))
+        self.assertEqual((w, h), (100, 50))
+        # Each scanline: the 2 2 w RLE marker, then three channels of RLE packets.
+        pos = 0
+        for _ in range(h):
+            self.assertEqual(body[pos:pos + 4], bytes((2, 2, w >> 8, w & 255)))
+            pos += 4
+            for _ in range(4):  # R, G, B and the shared exponent
+                got = 0
+                while got < w:
+                    n = body[pos]
+                    pos += 1
+                    if n > 128:
+                        pos += 1
+                        got += n - 128
+                    else:
+                        pos += n
+                        got += n
+        self.assertEqual(pos, len(body))
+
+    def test_main_fixes_sides_too_small_for_radiance(self):
+        w, h, body = self.convert(Image.new("RGB", (4, 1), (255, 255, 255)))
+        self.assertEqual((w, h), (8, 2))
+        self.assertEqual(body[:4], bytes((2, 2, 0, 8)))
+
+    def test_main_refuses_a_width_radiance_cannot_encode(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in.png")
+            Image.new("L", (40000, 2)).save(src)
+            with self.assertRaises(SystemExit) as e:
+                main([src, os.path.join(d, "out.hdr"), "--max", "100000"])
+            self.assertIn("32767", str(e.exception))
 
 
 if __name__ == "__main__":

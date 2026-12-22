@@ -1,0 +1,5 @@
+# handmade case: sharp_prism_rims; the 400-point outline from #31 has no sharp wall edges
+# check: all *
+def r(a) = 1 + 0.15*sin(9*a)
+def pt(a) = (round(10000*r(a)*cos(a))/10000, round(10000*r(a)*sin(a))/10000)
+p = extrude2d([pt(2*pi*i/400) for i in range(400)], 0, 0.2) | bevel(sharp, 0.01, segs=2)

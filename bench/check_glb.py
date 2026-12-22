@@ -22,7 +22,12 @@ def _is_int(v):
 
 
 def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:  # an int too large for a float
+        return False
 
 
 def check(path):
@@ -107,7 +112,7 @@ def check(path):
             values.append(None)
             continue
         ct, typ = a.get('componentType'), a.get('type')
-        if not _is_int(ct) or ct not in COMP or typ not in NCOMP:
+        if not _is_int(ct) or ct not in COMP or not isinstance(typ, str) or typ not in NCOMP:
             errs.append('accessor %d has unknown componentType/type' % i)
             values.append(None)
             continue
@@ -159,6 +164,10 @@ def check(path):
         need = (count - 1) * stride + element_size
         if abo + need > vbl:
             errs.append('accessor %d overruns its bufferView' % i)
+            values.append(None)
+            continue
+        if start + need > len(bin_):
+            errs.append('accessor %d data runs past the end of the BIN chunk' % i)
             values.append(None)
             continue
         try:
@@ -244,7 +253,8 @@ def check(path):
                 ii = pr['indices']
                 if not _is_int(ii) or not 0 <= ii < len(acc) or not isinstance(acc[ii], dict):
                     errs.append('mesh %d indices accessor out of range' % i)
-                elif acc[ii].get('type') != 'SCALAR' or acc[ii].get('componentType') not in INDEX_COMP:
+                elif acc[ii].get('type') != 'SCALAR' or not _is_int(acc[ii].get('componentType')) \
+                        or acc[ii].get('componentType') not in INDEX_COMP:
                     errs.append('mesh %d indices accessor must be unsigned integer SCALAR' % i)
                 else:
                     iv = values[ii]

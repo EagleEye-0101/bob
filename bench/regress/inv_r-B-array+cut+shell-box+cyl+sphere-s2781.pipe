@@ -1,0 +1,14 @@
+# expect: part B is unchanged when every primitive is rotated 90 degrees about z (suffix _r)
+# observed: g 2/0 c 1/1 wt True/True v 0.13405353/1.831385
+# check: inv_r B
+# fuzz seed=2781 mode=random scale=1
+_o1 = sphere(0.75, segs=8, rings=2, at=(0, 0.75, -0.75)) | array(3, (0.25, 0, 0))
+_o2 = cyl(0.5, 2, segs=3, axis=z, at=(0.5, 0.25, 0.5))
+_o3 = _o1 | cut(_o2)
+_o4 = _o3 | shell(0.02)
+B = _o4
+_r1 = sphere(0.75, segs=8, rings=2, at=(0, 0.75, -0.75)) | array(3, (0.25, 0, 0)) | rot(0, 0, 90)
+_r2 = cyl(0.5, 2, segs=3, axis=z, at=(0.5, 0.25, 0.5)) | rot(0, 0, 90)
+_r3 = _r1 | cut(_r2)
+_r4 = _r3 | shell(0.02)
+B_r = _r4

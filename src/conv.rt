@@ -8,10 +8,16 @@ use crate::real::Real;
 
 pub trait ToF64 {
     fn f64(self) -> f64;
+    /// `f64`, inlined, for hot loops (the path tracer, the booleans). A wide `f64` is out of
+    /// line: inlined, each costs some 80 bytes.
+    fn f64_in(self) -> f64;
 }
 
 pub trait ToU32 {
     fn u32(self) -> u32;
+    /// `u32`, inlined, for hot loops (the path tracer, the booleans). A checked `u32` is out
+    /// of line: inlined, each costs some 80 bytes.
+    fn u32_in(self) -> u32;
 }
 
 pub trait ToI64 {
@@ -35,6 +41,10 @@ macro_rules! exact_f64 {
             fn f64(self) -> f64 {
                 self as f64
             }
+            #[inline(always)]
+            fn f64_in(self) -> f64 {
+                self as f64
+            }
         }
     )*};
 }
@@ -43,8 +53,12 @@ exact_f64!(u8, u16, u32, i32);
 macro_rules! wide_f64 {
     ($($T:ty),*) => {$(
         impl ToF64 for $T {
-            #[inline(always)]
+            #[inline(never)]
             fn f64(self) -> f64 {
+                self.f64_in()
+            }
+            #[inline(always)]
+            fn f64_in(self) -> f64 {
                 if self <= 0xffff_ffff {
                     (self as u32) as f64
                 } else {
@@ -59,9 +73,13 @@ macro_rules! wide_f64 {
 wide_f64!(usize, u64);
 
 impl ToF64 for i64 {
-    #[inline(always)]
+    #[inline(never)]
     fn f64(self) -> f64 {
-        let m = self.unsigned_abs().f64();
+        self.f64_in()
+    }
+    #[inline(always)]
+    fn f64_in(self) -> f64 {
+        let m = self.unsigned_abs().f64_in();
         if self < 0 { -m } else { m }
     }
 }
@@ -73,13 +91,21 @@ impl ToF64 for u128 {
         let lo = (self & 0xffff_ffff_ffff_ffff) as u64;
         (Real(hi.f64()) * 18446744073709551616.0 + lo.f64()).0
     }
+    #[inline(always)]
+    fn f64_in(self) -> f64 {
+        self.f64()
+    }
 }
 
 macro_rules! to_u32 {
     ($($T:ty),*) => {$(
         impl ToU32 for $T {
-            #[inline(always)]
+            #[inline(never)]
             fn u32(self) -> u32 {
+                self.u32_in()
+            }
+            #[inline(always)]
+            fn u32_in(self) -> u32 {
                 if self < 0 || self > 0xffff_ffff {
                     too_big()
                 }
@@ -95,11 +121,19 @@ impl ToU32 for u32 {
     fn u32(self) -> u32 {
         self
     }
+    #[inline(always)]
+    fn u32_in(self) -> u32 {
+        self
+    }
 }
 
 impl ToU32 for i32 {
     #[inline(always)]
     fn u32(self) -> u32 {
+        self.u32_in()
+    }
+    #[inline(always)]
+    fn u32_in(self) -> u32 {
         if self < 0 {
             too_big()
         }

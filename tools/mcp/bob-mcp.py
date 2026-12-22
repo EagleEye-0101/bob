@@ -189,7 +189,10 @@ def work_dir(args):
     d = os.path.abspath(os.path.join(base, os.path.expanduser(d))) if d else base
     if not os.path.isdir(d):
         if d == base and not args.get("cwd"):
-            os.makedirs(d, exist_ok=True)
+            try:
+                os.makedirs(d, exist_ok=True)
+            except OSError as e:
+                raise ToolError("cannot use %s as the working directory: %s" % (d, e))
         else:
             raise ToolError("cwd %s is not a directory" % d)
     return d
@@ -550,7 +553,12 @@ def bob_value(v):
     if isinstance(v, (int, float)):
         return repr(v)
     if isinstance(v, str):
-        return json.dumps(v)
+        # Bob keeps a string literal exactly as written between the quotes: no escapes.
+        # Pick the quote the value does not contain rather than escaping it.
+        q = "'" if '"' in v and "'" not in v else '"'
+        if q in v:
+            raise ToolError("a string value with both ' and \" cannot be written as a Bob string")
+        return q + v + q
     if isinstance(v, list):
         return "(" + ", ".join(bob_value(x) for x in v) + ("," if len(v) == 1 else "") + ")"
     raise ToolError("set values are numbers, strings, booleans or lists")
@@ -585,13 +593,21 @@ def tool_batch(args, job):
         raise ToolError("sets must be a list")
     cwd = work_dir(args)
     _, mode = find_bob()
-    argv = ["eval"]
+    # --json: Bob prints JSON for a batch, but a lone script with no variants or
+    # out_dir is not a batch, and would otherwise print its human report.
+    argv = ["eval", "--json"]
     for v in sets:
         argv += ["--variant", variant(v)]
     out_dir = get_str(args, "out_dir")
-    exts = args.get("ext") or ["glb"]
+    exts = args.get("ext") or (["glb"] if out_dir else [])
     if isinstance(exts, str):
         exts = [exts]
+    if not isinstance(exts, list):
+        raise ToolError("ext must be a list of file types")
+    exts = [e.lower().lstrip(".") if isinstance(e, str) else e for e in exts]
+    for e in exts:
+        if e not in ("glb", "stl", "obj", "png"):
+            raise ToolError("ext is glb, stl, obj or png")
     if out_dir:
         arg, full = bob_path(out_dir, cwd, mode)
         try:
@@ -599,10 +615,8 @@ def tool_batch(args, job):
         except OSError as e:
             raise ToolError("cannot create %s: %s" % (full, e))
         argv += ["--out-dir", arg]
-        for e in exts:
-            if not isinstance(e, str) or e.lower().lstrip(".") not in ("glb", "stl", "obj", "png"):
-                raise ToolError("ext is glb, stl, obj or png")
-            argv += ["--ext", e.lower().lstrip(".")]
+    for e in exts:
+        argv += ["--ext", e]
     if args.get("scene"):
         argv.append("--scene")
     # The scripts go in a folder inside cwd, so that bob reaches them in Docker and WSL too.
@@ -617,12 +631,14 @@ def tool_batch(args, job):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     lines, good = [], 0
+    only = list(scripts)[0] if len(scripts) == 1 else None
     for line in out.splitlines():
         try:
             rep = json.loads(line)
         except ValueError:
             continue
-        name = os.path.splitext(os.path.basename(rep.pop("script", "")))[0]
+        named = rep.pop("script", None)
+        name = os.path.splitext(os.path.basename(named))[0] if named else (only or "")
         if sets:  # bob runs each script's variants in order: name_0, name_1, ...
             name = "%s_%d" % (name, len(lines) % len(sets))
         for key in ("elapsed_ms", "written", "set"):
@@ -630,8 +646,9 @@ def tool_batch(args, job):
         good += rep.get("ok") is True
         lines.append(dict({"name": name}, **rep))
     head = "%d/%d ok" % (good, n)
-    if out_dir:
-        head += "; files: %s/<name>.%s" % (os.path.normpath(os.path.join(cwd, out_dir)), "|".join(exts))
+    if exts:
+        where = os.path.normpath(os.path.join(cwd, out_dir)) if out_dir else cwd
+        head += "; files: %s/<name>.%s" % (where, "|".join(exts))
     body = [head] + ([err.strip()] if err.strip() else []) + [json.dumps(x, separators=(",", ":")) for x in lines]
     return [text("\n".join(body))], good < n
 
@@ -867,8 +884,9 @@ def handle(msg):
     elif method == "tools/list":
         result(rid, {"tools": TOOLS, "ttlMs": 3600000, "cacheScope": "public"})
     elif method == "tools/call":
-        if params.get("name") not in HANDLERS:
-            error(rid, -32602, "Unknown tool: %s" % params.get("name"))
+        name = params.get("name")
+        if not isinstance(name, str) or name not in HANDLERS:
+            error(rid, -32602, "Unknown tool: %s" % (name,))
             return
         token = meta.get("progressToken") if isinstance(meta, dict) else None
         job = Job(rid, token)

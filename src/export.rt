@@ -26,7 +26,7 @@ pub fn shade(m: &Mesh) -> Shaded {
         let c = (*vs.at((*t.at(2)) as usize));
         let n = b.sub(a).cross(c.sub(a));
         farea.push(n.len());
-        fnorm.push(n.norm());
+        fnorm.push(n.norm_in());
     }
     let mut out = Shaded { pos: Vec::with_capacity(ts.len().times(3)), nrm: Vec::with_capacity(ts.len().times(3)), idx: Vec::new() };
     let nt = ts.len();
@@ -137,7 +137,7 @@ pub fn shade(m: &Mesh) -> Shaded {
             let f = (*inc.at(s0.plus(a)));
             let t = (*ts.at(f));
             let c = if t[0] as usize == v { 0 } else if t[1] as usize == v { 1 } else { 2 };
-            (*out.nrm.at_mut(f.times(3).plus(c))) = (*sum.at((*slot.at(a)))).norm();
+            (*out.nrm.at_mut(f.times(3).plus(c))) = (*sum.at((*slot.at(a)))).norm_in();
             a = a.plus(1);
         }
         v = v.plus(1);
@@ -162,7 +162,7 @@ fn canon(v: V3) -> V3 {
 fn snap_nrm(n: V3) -> V3 {
     let n = canon(n);
     let s = rl(1.0e6);
-    canon(v3((n.x * s).round() / s, (n.y * s).round() / s, (n.z * s).round() / s)).norm()
+    canon(v3((n.x * s).round() / s, (n.y * s).round() / s, (n.z * s).round() / s)).norm_in()
 }
 
 /// The f32 bits of v, as stored, mixed into h.
@@ -267,7 +267,7 @@ fn push_f32(b: &mut Vec<u8>, v: Real) {
 pub fn stl(parts: &Vec<&Mesh>) -> Vec<u8> {
     let mut tris: Vec<(V3, V3, V3)> = Vec::new();
     for m in parts {
-        let (vs, ts) = m.tri_mesh();
+        let (vs, ts) = m.stl_mesh();
         for t in ts {
             tris.push(((*vs.at((*t.at(0)) as usize)), (*vs.at((*t.at(1)) as usize)), (*vs.at((*t.at(2)) as usize))));
         }
@@ -281,7 +281,7 @@ pub fn stl(parts: &Vec<&Mesh>) -> Vec<u8> {
     }
     push_u32(&mut b, tris.len().u32());
     for (a, bb, c) in tris {
-        let n = bb.sub(a).cross(c.sub(a)).norm();
+        let n = bb.sub(a).cross(c.sub(a)).norm_in();
         push_f32(&mut b, n.x);
         push_f32(&mut b, n.y);
         push_f32(&mut b, n.z);
@@ -820,6 +820,7 @@ const LEXT: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3
 const DBASE: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
 const DEXT: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
+#[inline(never)]
 pub fn deflate(data: &[u8]) -> Vec<u8> {
     let mut w = BitWriter { out: Vec::with_capacity(data.len() / 4 + 64), acc: 0, n: 0 };
     w.put(1, 1); // final block

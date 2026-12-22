@@ -128,7 +128,7 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
     let mut first = Vec::with_capacity(nodes.len());
     let z = Tri { p0: V3::zero(), e1: V3::zero(), e2: V3::zero() };
     for nd in nodes {
-        first.push(qs.len().u32());
+        first.push(qs.len().u32_in());
         let mut k = nd.start as usize;
         let end = k.plus(nd.count as usize);
         while k < end {
@@ -138,7 +138,7 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
                 t[j] = (*tris.at(k.plus(j)));
                 j += 1;
             }
-            let mut q = Quad { p: [f64x4::splat(0.0); 9], base: k.u32() };
+            let mut q = Quad { p: [f64x4::splat(0.0); 9], base: k.u32_in() };
             let mut c = 0;
             while c < 9 {
                 q.p[c] = lanes(&t, c);
@@ -187,7 +187,7 @@ impl Bvh {
             (*nodes.at_mut(ni)).hi = hi;
             let count = e.minus(s);
             if count <= 4 {
-                (*nodes.at_mut(ni)).start = s.u32();
+                (*nodes.at_mut(ni)).start = s.u32_in();
                 (*nodes.at_mut(ni)).count = count as u32;
                 continue;
             }
@@ -209,7 +209,7 @@ impl Bvh {
                     while k < e {
                         let bx = (*boxes.at((*idx.at(k))));
                         let c = bx.0.add(bx.1).mul(rl(0.5));
-                        let mut b = (((c.axis(axis) - cl) * scale).to_usize());
+                        let mut b = (((c.axis(axis) - cl) * scale).to_usize_in());
                         if b >= B {
                             b = B - 1;
                         }
@@ -250,7 +250,7 @@ impl Bvh {
                         }
                         let rc = sc[split];
                         if lc > 0 && rc > 0 {
-                            let cost = area_of(l_lo, l_hi) * (lc.f64()) + area_of(slo[split], shi[split]) * (rc.f64());
+                            let cost = area_of(l_lo, l_hi) * (lc.f64_in()) + area_of(slo[split], shi[split]) * (rc.f64_in());
                             if cost < best_cost {
                                 best_cost = cost;
                                 best_axis = axis;
@@ -262,7 +262,7 @@ impl Bvh {
                 }
                 axis += 1;
             }
-            let leaf_cost = area_of(lo, hi) * (count.f64());
+            let leaf_cost = area_of(lo, hi) * (count.f64_in());
             if best_cost >= leaf_cost * 1.2 && count <= 16 || best_cost >= rl(1e299) {
                 if best_cost >= rl(1e299) && count > 16 {
                     // All centroids coincide: split in the middle.
@@ -270,13 +270,13 @@ impl Bvh {
                     let l = nodes.len();
                     nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
                     nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-                    (*nodes.at_mut(ni)).start = l.u32();
+                    (*nodes.at_mut(ni)).start = l.u32_in();
                     stack.push((l, s, mid));
                     stack.push((l + 1, mid, e));
                     continue;
                 }
-                (*nodes.at_mut(ni)).start = s.u32();
-                (*nodes.at_mut(ni)).count = count.u32();
+                (*nodes.at_mut(ni)).start = s.u32_in();
+                (*nodes.at_mut(ni)).count = count.u32_in();
                 continue;
             }
             let cl = clo.axis(best_axis);
@@ -287,7 +287,7 @@ impl Bvh {
             while a < b {
                 let bx = (*boxes.at((*idx.at(a))));
                 let c = bx.0.add(bx.1).mul(rl(0.5));
-                let mut bin = (((c.axis(best_axis) - cl) * scale).to_usize());
+                let mut bin = (((c.axis(best_axis) - cl) * scale).to_usize_in());
                 if bin >= B {
                     bin = B - 1;
                 }
@@ -302,7 +302,7 @@ impl Bvh {
             let l = nodes.len();
             nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
             nodes.push(Node { lo: V3::zero(), hi: V3::zero(), start: 0, count: 0 });
-            (*nodes.at_mut(ni)).start = l.u32();
+            (*nodes.at_mut(ni)).start = l.u32_in();
             stack.push((l, s, mid));
             stack.push((l + 1, mid, e));
         }
@@ -387,7 +387,7 @@ impl Bvh {
                                             return Some(Hit { t: tt, u, v, tri: k });
                                         }
                                         let t = &(*self.tris.at(k));
-                                        *tr = tr.hadamard(pass_through(&(*mats.at(mi)), t.e1.cross(t.e2).norm(), d, tt));
+                                        *tr = tr.hadamard(pass_through(&(*mats.at(mi)), t.e1.cross(t.e2).norm_in(), d, tt));
                                         if tr.max_comp() < rl(1e-3) {
                                             return Some(Hit { t: tt, u, v, tri: k });
                                         }
@@ -521,7 +521,7 @@ pub fn value_noise(p: V3) -> (Real, V3) {
     let zi = p.z.floor();
     let (tx, ty, tz) = (p.x - xi, p.y - yi, p.z - zi);
     let (fx, fy, fz) = (smooth_t(tx), smooth_t(ty), smooth_t(tz));
-    let (x, y, z) = (xi.to_i64() as i64, yi.to_i64() as i64, zi.to_i64() as i64);
+    let (x, y, z) = (xi.to_i64_in() as i64, yi.to_i64_in() as i64, zi.to_i64_in() as i64);
     let c000 = hash3(x, y, z);
     let c100 = hash3(x.plus(1), y, z);
     let c010 = hash3(x, y.plus(1), z);
@@ -553,7 +553,7 @@ fn noise_v(p: V3) -> Real {
     let zi = p.z.floor();
     let (tx, ty, tz) = (p.x - xi, p.y - yi, p.z - zi);
     let (fx, fy, fz) = (smooth_t(tx), smooth_t(ty), smooth_t(tz));
-    let (x, y, z) = (xi.to_i64() as i64, yi.to_i64() as i64, zi.to_i64() as i64);
+    let (x, y, z) = (xi.to_i64_in() as i64, yi.to_i64_in() as i64, zi.to_i64_in() as i64);
     let c000 = hash3(x, y, z);
     let c100 = hash3(x.plus(1), y, z);
     let c010 = hash3(x, y.plus(1), z);
@@ -608,9 +608,9 @@ fn fbm(p: V3, oct: usize) -> Real {
 }
 
 fn voronoi(p: V3) -> Real {
-    let xi = (p.x.floor()).to_i64() as i64;
-    let yi = (p.y.floor()).to_i64() as i64;
-    let zi = (p.z.floor()).to_i64() as i64;
+    let xi = (p.x.floor()).to_i64_in() as i64;
+    let yi = (p.y.floor()).to_i64_in() as i64;
+    let zi = (p.z.floor()).to_i64_in() as i64;
     let mut best = rl(1e9);
     let mut dx = -1;
     while dx <= 1 {
@@ -622,9 +622,9 @@ fn voronoi(p: V3) -> Real {
                 let cy = yi.plus(dy);
                 let cz = zi.plus(dz);
                 let fp = v3(
-                    cx.f64() + hash3(cx, cy, cz),
-                    cy.f64() + hash3(cy, cz, cx.plus(7)),
-                    cz.f64() + hash3(cz, cx, cy.plus(13)),
+                    cx.f64_in() + hash3(cx, cy, cz),
+                    cy.f64_in() + hash3(cy, cz, cx.plus(7)),
+                    cz.f64_in() + hash3(cz, cx, cy.plus(13)),
                 );
                 let d = fp.sub(p).len();
                 if d < best {
@@ -642,7 +642,7 @@ fn voronoi(p: V3) -> Real {
 /// Mortar lines of the brick pattern, in pattern space.
 fn mortar(q: V3) -> bool {
     let row = q.z.floor();
-    let off = if (row.to_i64() as i64).rem_euclid(2) == 0 { 0.0 } else { 0.5 };
+    let off = if (row.to_i64_in() as i64).rem_euclid(2) == 0 { 0.0 } else { 0.5 };
     let bx = q.x * 0.5 + off;
     let by = q.y * 0.5 + off;
     let m = rl(0.06);
@@ -656,7 +656,7 @@ fn pattern(kind: u8, p: V3, scale: Real) -> Real {
     let q = p.mul(scale).add(V3::splat(rl(1.234e-4)));
     match kind {
         SH_CHECKER => {
-            let s = ((q.x.floor() + q.y.floor() + q.z.floor()).to_i64()) as i64;
+            let s = ((q.x.floor() + q.y.floor() + q.z.floor()).to_i64_in()) as i64;
             if s.rem_euclid(2) == 0 {
                 rl(0.0)
             } else {
@@ -691,7 +691,7 @@ fn pattern(kind: u8, p: V3, scale: Real) -> Real {
         SH_VORONOI => voronoi(q),
         SH_WAVE => 0.5 + 0.5 * (q.x * 2.0 + 2.0 * fbm(q.mul(rl(0.5)), 3)).sin(),
         SH_STRIPES => {
-            let s = (q.z.floor()).to_i64() as i64;
+            let s = (q.z.floor()).to_i64_in() as i64;
             if s.rem_euclid(2) == 0 {
                 rl(0.0)
             } else {
@@ -726,8 +726,8 @@ struct Mat {
 fn planks(p: V3, w: Real, fp: Real) -> (V3, Real, Real) {
     let len = w * 7.0;
     let j = (p.y / w).floor();
-    let u = p.x / len + hash3(j.to_i64(), 3, 11);
-    let h = hash3(u.floor().to_i64(), j.to_i64(), 5);
+    let u = p.x / len + hash3(j.to_i64_in(), 3, 11);
+    let h = hash3(u.floor().to_i64_in(), j.to_i64_in(), 5);
     let (fy, fx) = ((p.y / w - j) * w, (u - u.floor()) * len);
     let e = fmin(fmin(fy, w - fy), fmin(fx, len - fx));
     let h7 = h * 7.0;
@@ -764,7 +764,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             if m.bump > rl(0.0) {
                 // Water: wave crests run across the view, so slopes tilt toward the eye and
                 // reflections stretch into long vertical streaks.
-                let f = v3(d.x, d.y + 1e-9, rl(0.0)).norm();
+                let f = v3(d.x, d.y + 1e-9, rl(0.0)).norm_in();
                 let sd = v3(-f.y, f.x, rl(0.0));
                 // Only level faces ripple, not the sides of a body of water.
                 let (_, g) = fbm_d(v3(q.dot(f), q.dot(sd) * 0.25, q.z), 4);
@@ -811,10 +811,10 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             let u = (if side { p.y } else { p.x }) * sc;
             let v = p.z * sc;
             let (fu, fv) = (u - u.floor(), v - v.floor());
-            let (iu, iv) = (u.floor().to_i64(), v.floor().to_i64());
-            let f = (tex.0.x * 7.3 + tex.0.y * 3.1 + (if side { n.x } else { n.y * 2.0 }).signum() * 5.0).to_i64();
+            let (iu, iv) = (u.floor().to_i64_in(), v.floor().to_i64_in());
+            let f = (tex.0.x * 7.3 + tex.0.y * 3.1 + (if side { n.x } else { n.y * 2.0 }).signum() * 5.0).to_i64_in();
             let lit = if m.lit > rl(0.0) { m.lit } else { rl(0.5) };
-            let g = (u / (2.0 + 7.0 * hash3(iv, f, 7)).floor()).floor().to_i64();
+            let g = (u / (2.0 + 7.0 * hash3(iv, f, 7)).floor()).floor().to_i64_in();
             let on = hash3(g, iv, f) < lit || hash3(iv, f, 3) < lit * 0.3;
             let hb = hash3(g, iv, f.plus(1));
             let bright = 0.15 + 0.85 * hb * hb * hb;
@@ -857,7 +857,7 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
                 )
             };
             let gt = g.sub(n.mul(g.dot(n)));
-            nn = n.sub(gt.mul(m.bump * 0.02 / fmax(m.shader_scale, rl(1e-3)) * m.shader_scale)).norm();
+            nn = n.sub(gt.mul(m.bump * 0.02 / fmax(m.shader_scale, rl(1e-3)) * m.shader_scale)).norm_in();
         }
     }
     if m.fx.y > rl(0.0) {
@@ -910,7 +910,7 @@ fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real) -> 
     if m.ti[2] > 0 {
         let (t1, t2) = onb(n);
         let h0 = t(2, V3::zero()).lum();
-        r.2 = n.sub(t1.mul(t(2, t1).lum() - h0).add(t2.mul(t(2, t2).lum() - h0)).mul(m.bump)).norm();
+        r.2 = n.sub(t1.mul(t(2, t1).lum() - h0).add(t2.mul(t(2, t2).lum() - h0)).mul(m.bump)).norm_in();
     }
     r
 }
@@ -921,7 +921,7 @@ fn photo(m: &Material, imgs: &Vec<Img>, p: V3, n: V3, base: V3, rough: Real) -> 
 #[inline(never)]
 fn tri(imgs: &Vec<Img>, i: usize, p: V3, off: V3, n: V3, s: Real) -> V3 {
     let im = &(*imgs.at(i.minus(1)));
-    let p = p.add(off.mul(s / im.w.f64())).mul(1.0 / s);
+    let p = p.add(off.mul(s / im.w.f64_in())).mul(1.0 / s);
     let a = n.hadamard(n);
     let a = a.hadamard(a);
     let mut c = V3::zero();
@@ -938,7 +938,7 @@ fn tri(imgs: &Vec<Img>, i: usize, p: V3, off: V3, n: V3, s: Real) -> V3 {
 /// Bilinear lookup of a tiling picture at (u, v) tile widths, v up.
 #[inline(never)]
 fn texel(im: &Img, u: Real, v: Real) -> V3 {
-    let (w, h) = (rl(im.w.f64()), rl(im.h.f64()));
+    let (w, h) = (rl(im.w.f64_in()), rl(im.h.f64_in()));
     let v = v * w / h;
     let (x, y) = ((u - u.floor()) * w, (v.floor() + 1.0 - v) * h);
     v3(bil(&im.px, im.w, im.h, x, y, 0), bil(&im.px, im.w, im.h, x, y, 1), bil(&im.px, im.w, im.h, x, y, 2))
@@ -959,7 +959,7 @@ fn wear(w: Real, q: V3, fp: Real, base: V3, rough: Real, n: V3) -> (V3, Real, V3
     let g = fbm_d(turn(q).mul(rl(250.0)), 3).1;
     let g = v3(-0.8 * g.y - 0.6 * g.z, 0.8 * g.x + 0.36 * g.y - 0.48 * g.z, 0.6 * g.x - 0.48 * g.y + 0.64 * g.z);
     let gt = g.sub(n.mul(g.dot(n)));
-    (base.mul(1.0 - 0.12 * w * sm), rough + w * 0.25 * smooth_step(rl(0.4), rl(0.8), sm), n.sub(gt.mul(w * 0.02 * clamp(1.0 - fp * 500.0, rl(0.0), rl(1.0)))).norm())
+    (base.mul(1.0 - 0.12 * w * sm), rough + w * 0.25 * smooth_step(rl(0.4), rl(0.8), sm), n.sub(gt.mul(w * 0.02 * clamp(1.0 - fp * 500.0, rl(0.0), rl(1.0)))).norm_in())
 }
 
 #[inline(never)]
@@ -975,7 +975,7 @@ fn cosine_sample(n: V3, r1: Real, r2: Real) -> V3 {
     let phi = 2.0 * PI * r1;
     let r = r2.sqrt();
     let (t, b) = onb(n);
-    t.mul(r * phi.cos()).add(b.mul(r * phi.sin())).add(n.mul((1.0 - r2).sqrt())).norm()
+    t.mul(r * phi.cos()).add(b.mul(r * phi.sin())).add(n.mul((1.0 - r2).sqrt())).norm_in()
 }
 
 fn ggx_d(nh: Real, a: Real) -> Real {
@@ -1047,7 +1047,7 @@ fn brush_frame(n: V3, bt: V3) -> (V3, V3) {
     let t = c.add(vf(0.3, 0.0, 0.0).mul(fmax(1.0 - c.len() * 5.0, rl(0.0))));
     let bp = bt.sub(n.mul(bt.dot(n)));
     let t = if bp.len() > rl(1e-9) { bp } else { t };
-    let t = t.sub(n.mul(t.dot(n))).norm();
+    let t = t.sub(n.mul(t.dot(n))).norm_in();
     (t, n.cross(t))
 }
 
@@ -1073,7 +1073,7 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
     if m.lam {
         return m.base.mul(nl / PI);
     }
-    let h = wo.add(wi).norm();
+    let h = wo.add(wi).norm_in();
     let nh = fmax(n.dot(h), rl(0.0));
     let vh = fmax(wo.dot(h), rl(0.0));
     let a = m.rough * m.rough;
@@ -1145,7 +1145,7 @@ fn ggx_pdf(n: V3, wo: V3, h: V3, a: Real) -> Real {
 #[inline(always)]
 fn ggx_sample_vndf(n: V3, tb: (V3, V3), wo: V3, a: Real, ay: Real, u1: Real, u2: Real) -> V3 {
     let (t, b) = tb;
-    let vh = v3(a * wo.dot(t), ay * wo.dot(b), fmax(wo.dot(n), rl(1e-6))).norm();
+    let vh = v3(a * wo.dot(t), ay * wo.dot(b), fmax(wo.dot(n), rl(1e-6))).norm_in();
     let l2 = vh.x * vh.x + vh.y * vh.y;
     let t1 = if l2 > rl(0.0) { v3(-vh.y, vh.x, rl(0.0)).mul(1.0 / l2.sqrt()) } else { vf(1.0, 0.0, 0.0) };
     let t2 = vh.cross(t1);
@@ -1155,8 +1155,8 @@ fn ggx_sample_vndf(n: V3, tb: (V3, V3), wo: V3, a: Real, ay: Real, u1: Real, u2:
     let s = 0.5 * (1.0 + vh.z);
     let p2 = (1.0 - s) * (1.0 - p1 * p1).max(rl(0.0)).sqrt() + s * r * phi.sin();
     let nh = t1.mul(p1).add(t2.mul(p2)).add(vh.mul((1.0 - p1 * p1 - p2 * p2).max(rl(0.0)).sqrt()));
-    let ne = v3(a * nh.x, ay * nh.y, fmax(nh.z, rl(0.0))).norm();
-    t.mul(ne.x).add(b.mul(ne.y)).add(n.mul(ne.z)).norm()
+    let ne = v3(a * nh.x, ay * nh.y, fmax(nh.z, rl(0.0))).norm_in();
+    t.mul(ne.x).add(b.mul(ne.y)).add(n.mul(ne.z)).norm_in()
 }
 
 fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real)) -> Real {
@@ -1165,7 +1165,7 @@ fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real)) -> Real {
         return rl(0.0);
     }
     let (pd, ps, pc) = lp;
-    let h = wo.add(wi).norm();
+    let h = wo.add(wi).norm_in();
     let a = m.rough * m.rough;
     let mut p = pd * nl / PI
         + ps * if m.asp < rl(1.0) {
@@ -1215,12 +1215,12 @@ struct RLight {
 
 fn prep_light(l: &Light, camera: bool) -> RLight {
     let kind = l.ty();
-    let dir = l.dir.norm();
+    let dir = l.dir.norm_in();
     let (mut t, mut b) = onb(dir);
     if l.size2 > rl(0.0) {
         // A rectangle lies level across (t) and as upright as it can (b).
         let h = vf(0.0, 0.0, 1.0).cross(dir);
-        t = if h.len() > rl(1e-6) { h.norm() } else { vf(1.0, 0.0, 0.0) };
+        t = if h.len() > rl(1e-6) { h.norm_in() } else { vf(1.0, 0.0, 0.0) };
         b = dir.cross(t);
     }
     let mut r = RLight {
@@ -1271,7 +1271,7 @@ fn sample_light(l: &RLight, p: V3, rng: &mut Rng) -> Option<LightSample> {
         let z = 1.0 - rng.f() * (1.0 - l.cos_max);
         let st = (1.0 - z * z).max(rl(0.0)).sqrt();
         let phi = 2.0 * PI * rng.f();
-        let wi = l.t.mul(st * phi.cos()).add(l.b.mul(st * phi.sin())).sub(l.dir.mul(z)).norm();
+        let wi = l.t.mul(st * phi.cos()).add(l.b.mul(st * phi.sin())).sub(l.dir.mul(z)).norm_in();
         let omega = 2.0 * PI * (1.0 - l.cos_max);
         let pdf = if omega > rl(1e-9) { 1.0 / omega } else { rl(0.0) };
         return Some(LightSample { wi, dist: rl(1e30), radiance: l.color.mul(l.power), pdf });
@@ -1419,7 +1419,7 @@ impl<'a> Env<'a> {
         let mut tot = rl(0.0);
         let mut i = 0;
         while i < px.len().min(n) {
-            tot += fmax((*px.at(i)).lum(), rl(0.0)) * (PI * (rl(i.over(w).f64()) + 0.5) / rl(h.f64())).sin() + 1e-9;
+            tot += fmax((*px.at(i)).lum(), rl(0.0)) * (PI * (rl(i.over(w).f64_in()) + 0.5) / rl(h.f64_in())).sin() + 1e-9;
             (*e.cdf.at_mut(i)) = tot;
             i += 1;
         }
@@ -1429,15 +1429,15 @@ impl<'a> Env<'a> {
     /// Direction of continuous pixel coordinates.
     #[inline(never)]
     fn dir(&self, fx: Real, fy: Real) -> V3 {
-        let th = PI * fy / self.h.f64();
-        let ph = (0.5 - fx / self.w.f64()) * 2.0 * PI + self.rot;
+        let th = PI * fy / self.h.f64_in();
+        let ph = (0.5 - fx / self.w.f64_in()) * 2.0 * PI + self.rot;
         v3(th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos())
     }
 
     #[inline(never)]
     fn pix(&self, d: V3) -> (Real, Real) {
         let u = 0.5 - (d.y.atan2(d.x) - self.rot) / (2.0 * PI);
-        ((u - u.floor()) * self.w.f64(), clamp(d.z, rl(-1.0), rl(1.0)).acos() / PI * self.h.f64())
+        ((u - u.floor()) * self.w.f64_in(), clamp(d.z, rl(-1.0), rl(1.0)).acos() / PI * self.h.f64_in())
     }
 
     #[inline(never)]
@@ -1447,11 +1447,11 @@ impl<'a> Env<'a> {
         }
         // Bilinear, wrapping around in x.
         let (fx, fy) = self.pix(d);
-        let (x0, y0) = ((fx - 0.5).floor(), clamp((fy - 0.5).floor(), rl(0.0), rl(self.h.minus(1).f64())));
+        let (x0, y0) = ((fx - 0.5).floor(), clamp((fy - 0.5).floor(), rl(0.0), rl(self.h.minus(1).f64_in())));
         let (tx, ty) = (fx - 0.5 - x0, clamp(fy - 0.5 - y0, rl(0.0), rl(1.0)));
         let w = self.w.i64();
-        let at = |x: i64, y: Real| (*self.img.at(y.to_usize().min(self.h.minus(1)).times(self.w).plus(x.rem_euclid(w).usize())));
-        let xi = x0.to_i64();
+        let at = |x: i64, y: Real| (*self.img.at(y.to_usize_in().min(self.h.minus(1)).times(self.w).plus(x.rem_euclid(w).usize())));
+        let xi = x0.to_i64_in();
         at(xi, y0).lerp(at(xi.plus(1), y0), tx).lerp(at(xi, y0 + 1.0).lerp(at(xi.plus(1), y0 + 1.0), tx), ty).mul(self.k)
     }
 
@@ -1459,9 +1459,9 @@ impl<'a> Env<'a> {
     #[inline(never)]
     fn pdf(&self, d: V3) -> Real {
         let (fx, fy) = self.pix(d);
-        let i = fy.to_usize().min(self.h.minus(1)).times(self.w).plus(fx.to_usize().min(self.w.minus(1)));
+        let i = fy.to_usize_in().min(self.h.minus(1)).times(self.w).plus(fx.to_usize_in().min(self.w.minus(1)));
         let f = (*self.cdf.at(i)) - if i > 0 { (*self.cdf.at(i - 1)) } else { rl(0.0) };
-        f / (*self.cdf.at(self.cdf.len().minus(1))) * (self.cdf.len()).f64() / (2.0 * PI * PI * fmax((1.0 - d.z * d.z).sqrt(), rl(1e-6)))
+        f / (*self.cdf.at(self.cdf.len().minus(1))) * (self.cdf.len()).f64_in() / (2.0 * PI * PI * fmax((1.0 - d.z * d.z).sqrt(), rl(1e-6)))
     }
 
     #[inline(never)]
@@ -1476,7 +1476,7 @@ impl<'a> Env<'a> {
                 hi = mid;
             }
         }
-        let d = self.dir(rng.f() + lo.modulo(self.w).f64(), rng.f() + lo.over(self.w).f64());
+        let d = self.dir(rng.f() + lo.modulo(self.w).f64_in(), rng.f() + lo.over(self.w).f64_in());
         (d, self.pdf(d))
     }
 
@@ -1529,8 +1529,8 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
         let at = &(*c.bvh.attrs.at(h.tri));
         let p = o.add(d.mul(h.t));
         let w = 1.0 - h.u - h.v;
-        let ng = t.e1.cross(t.e2).norm();
-        let mut n = at.n0.mul(w).add(at.n1.mul(h.u)).add(at.n2.mul(h.v)).norm();
+        let ng = t.e1.cross(t.e2).norm_in();
+        let mut n = at.n0.mul(w).add(at.n1.mul(h.u)).add(at.n2.mul(h.v)).norm_in();
         if at.edge != u32::MAX {
             // Rounded edges: within `round` of a hard edge the normal turns toward the
             // neighbouring face's, reaching the mean of the two on the edge itself.
@@ -1548,7 +1548,7 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
                 }
                 k += 1;
             }
-            n = n.norm();
+            n = n.norm_in();
         }
         let front = ng.dot(d) < rl(0.0);
         let ngf = if front { ng } else { ng.neg() };
@@ -1559,7 +1559,7 @@ fn intersect_scene(c: &Ctx, o: V3, d: V3, tmax: Real, st: &mut Stack) -> Option<
         // surfaces) would shade black: tilt it back just past perpendicular.
         let cv = -n.dot(d);
         if cv < rl(0.02) {
-            n = n.sub(d.mul(0.02 - cv)).norm();
+            n = n.sub(d.mul(0.02 - cv)).norm_in();
         }
         best_t = h.t;
         surf = Some(Surf { p, n, ng: ngf, front, mat: at.mat as usize });
@@ -1685,7 +1685,7 @@ fn walk(c: &Ctx, raw: &Material, alb: V3, p: V3, ng: V3, n: V3, wo: V3, ior: Rea
     let mut o = p.sub(ng.mul(1e-5 * (1.0 + p.len())));
     let mut i = 0;
     while i < 256 {
-        let k = (rng.f() * 3.0).to_usize().min(2);
+        let k = (rng.f() * 3.0).to_usize_in().min(2);
         let t = -(1.0 - rng.f()).ln() / sig_t.axis(k);
         let hit = intersect_scene(c, o, d, t, st);
         let tr = vexp(sig_t.mul(-(match &hit { Some((th, _)) => *th, None => t })));
@@ -1746,7 +1746,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 od *= (-o.z / wd.fog_height).exp() * if a.abs() < rl(1e-6) { rl(1.0) } else { (1.0 - (-a).exp()) / a };
             }
             let tr = (-od).exp();
-            let fc = if wd.physical > rl(0.0) { sky(wd, v3(d.x, d.y, fmax(d.z, rl(0.03))).norm()) } else { wd.fog_color.mul(wd.strength) };
+            let fc = if wd.physical > rl(0.0) { sky(wd, v3(d.x, d.y, fmax(d.z, rl(0.03))).norm_in()) } else { wd.fog_color.mul(wd.strength) };
             l = l.add(beta.hadamard(fc.mul(1.0 - tr)));
             beta = beta.mul(tr);
             if tr < rl(1e-4) {
@@ -1863,11 +1863,11 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             // makes speckle the denoiser can't remove, so the first few such
             // surfaces trace both, each weighted by its Fresnel share.
             if !after_opaque && m.rough <= rl(0.03) && splits < 3 && f > rl(0.0) && f < rl(1.0) && np < 4 {
-                let rd = h.mul(2.0 * cos_i).sub(wo).norm();
+                let rd = h.mul(2.0 * cos_i).sub(wo).norm_in();
                 let k = 1.0 / eta;
                 let c2 = 1.0 - k * k * (1.0 - cos_i * cos_i);
                 if rd.dot(s.ng) > rl(0.0) && c2 >= rl(0.0) {
-                    let td = wo.neg().mul(k).add(h.mul(k * cos_i - c2.sqrt())).norm();
+                    let td = wo.neg().mul(k).add(h.mul(k * cos_i - c2.sqrt())).norm_in();
                     if td.dot(s.ng) < rl(0.0) {
                         pend[np] = Branch { o: s.p.add(rd.mul(eps)), d: rd, beta: beta.mul(f), sig, bounce: bounce + 1 };
                         np += 1;
@@ -1900,7 +1900,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 let k = 1.0 / eta;
                 let c2 = 1.0 - k * k * (1.0 - cos_i * cos_i);
                 refl = c2 < rl(0.0) || rng.f() < fresnel_dielectric(fmax(cos_i, rl(0.0)), eta);
-                nd = if refl { h.mul(2.0 * cos_i).sub(wo).norm() } else { wo.neg().mul(k).add(h.mul(k * cos_i - c2.max(rl(0.0)).sqrt())).norm() };
+                nd = if refl { h.mul(2.0 * cos_i).sub(wo).norm_in() } else { wo.neg().mul(k).add(h.mul(k * cos_i - c2.max(rl(0.0)).sqrt())).norm_in() };
                 if refl == (nd.dot(s.ng) > rl(0.0)) && (smooth || rng.f() < smith_g1(nd.dot(n).abs(), a)) {
                     break;
                 }
@@ -2016,7 +2016,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                 (onb(n), a, a)
             };
             let h = ggx_sample_vndf(n, tb, wo, ax, ay, rng.f(), rng.f());
-            h.mul(2.0 * wo.dot(h)).sub(wo).norm()
+            h.mul(2.0 * wo.dot(h)).sub(wo).norm_in()
         };
         if wi.dot(sng) <= rl(0.0) {
             break;
@@ -2094,19 +2094,19 @@ fn frame_camera(sc: &Scene, lo: V3, hi: V3, aspect: Real) -> Cam {
             5 => vf(0.0, -0.001, 1.0),
             _ => vf(1.0, -1.35, 0.95),
         }
-        .norm();
+        .norm_in();
         let half = deg(c.fov * 0.5);
         let fit = if aspect < rl(1.0) { (half.tan() * aspect).atan() } else { half };
         let dist = radius / fit.sin() * 1.08;
         (center.add(dir.mul(dist)), center)
     };
-    let fwd = target.sub(pos).norm();
+    let fwd = target.sub(pos).norm_in();
     let mut right = fwd.cross(vf(0.0, 0.0, 1.0));
     if right.len() < rl(1e-6) {
         right = vf(1.0, 0.0, 0.0);
     }
-    let right = right.norm();
-    let up = right.cross(fwd).norm();
+    let right = right.norm_in();
+    let up = right.cross(fwd).norm_in();
     let focus = if c.focus > rl(0.0) { c.focus } else { target.sub(pos).len() };
     Cam {
         pos,
@@ -2164,7 +2164,7 @@ fn studio_rig(lo: V3, hi: V3) -> Vec<Light> {
     let mk = |kind: &str, pos: V3, power: Real, size: Real, color: V3| Light {
         kind: st(kind),
         pos,
-        dir: c.sub(pos).norm(),
+        dir: c.sub(pos).norm_in(),
         color,
         power,
         radius: rl(0.0),
@@ -2207,7 +2207,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let mut edges: Vec<V3> = Vec::new();
     for m in parts {
         let sh = shade(m);
-        let mi = mats.len().u32();
+        let mi = mats.len().u32_in();
         let mut mt = (*m.mat).clone();
         if mt.fx.x <= rl(0.0) {
             mt.fx.x = rs.round;
@@ -2216,9 +2216,9 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         if mt.fx.x > rl(0.0) {
             let (_, ts) = m.tri_mesh();
             let nt = ts.len();
-            let fnr = |t: usize| (*sh.pos.at(t.times(3).plus(1))).sub((*sh.pos.at(t.times(3)))).cross((*sh.pos.at(t.times(3).plus(2))).sub((*sh.pos.at(t.times(3))))).norm();
+            let fnr = |t: usize| (*sh.pos.at(t.times(3).plus(1))).sub((*sh.pos.at(t.times(3)))).cross((*sh.pos.at(t.times(3).plus(2))).sub((*sh.pos.at(t.times(3))))).norm_in();
             if nt.times(3) == sh.idx.len() {
-                eb = (edges.len() / 3).u32();
+                eb = (edges.len() / 3).u32_in();
                 let mut keys: Vec<u64> = Vec::with_capacity(nt.times(3));
                 for t in &ts {
                     let mut k = 0;
@@ -2258,7 +2258,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             lo = lo.min(p0).min((*sh.pos.at(b))).min((*sh.pos.at(cc)));
             hi = hi.max(p0).max((*sh.pos.at(b))).max((*sh.pos.at(cc)));
             tris.push(Tri { p0, e1: (*sh.pos.at(b)).sub(p0), e2: (*sh.pos.at(cc)).sub(p0) });
-            attrs.push(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32()) } });
+            attrs.push(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32_in()) } });
             k = k.plus(3);
         }
     }
@@ -2303,10 +2303,10 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         );
         rlights.push(prep_light(&ws, true));
     }
-    let cam = frame_camera(sc, lo, hi, rl(w.f64()) / h.f64());
+    let cam = frame_camera(sc, lo, hi, rl(w.f64_in()) / h.f64_in());
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
-    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
+    let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
     let mut k = 0;
     while k < bvh.tris.len() {
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));
@@ -2318,7 +2318,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             let pw = ll * cl * 0.5;
             if pw > rl(0.0) {
                 ctx.emit_total += pw;
-                ctx.emit_tri.push(k.u32());
+                ctx.emit_tri.push(k.u32_in());
                 ctx.emit_le.push(le);
                 ctx.emit_ng.push(if cl > rl(1e-300) { cr.mul(1.0 / cl) } else { vf(0.0, 0.0, 1.0) });
                 ctx.emit_lum.push(ll);
@@ -2329,7 +2329,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     }
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
-    let aspect = rl(w.f64()) / h.f64();
+    let aspect = rl(w.f64_in()) / h.f64_in();
     // Render rows interleaved across threads.
     let mut color = vec![V3::zero(); w.times(h)];
     let mut alb = vec![V3::zero(); w.times(h)];
@@ -2384,13 +2384,13 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         for c in r {
             let mut k = 0;
             while k < 3 {
-                rgb.push(c.axis(k).to_usize().min(255) as u8);
+                rgb.push(c.axis(k).to_usize_in().min(255) as u8);
                 k += 1;
             }
         }
     }
     let stats = cat!("render ", w, 'x', h, " spp=", spp, " bounces=", rs.bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", Fixed(t_bvh, 1), "ms trace=", Fixed(t_trace - t_bvh, 1), "ms denoise=", Fixed(t_dn - t_trace, 1), "ms");
-    let a = if rs.transparent { cov.iter().map(|v| (*v * 255.0 + 0.5).to_usize().min(255) as u8).collect() } else { Vec::new() };
+    let a = if rs.transparent { cov.iter().map(|v| (*v * 255.0 + 0.5).to_usize_in().min(255) as u8).collect() } else { Vec::new() };
     Image { w, h, rgb, a, stats }
 }
 
@@ -2425,8 +2425,8 @@ fn tone(tm: usize, v: Real, agx: Real) -> Real {
 /// Bilinear lookup of channel ch at pixel coordinates (x, y), clamped to the frame.
 #[inline(never)]
 fn bil(c: &Vec<V3>, w: usize, h: usize, x: Real, y: Real, ch: usize) -> Real {
-    let (fx, fy) = (clamp(x - 0.5, rl(0.0), rl(w.f64()) - 1.001), clamp(y - 0.5, rl(0.0), rl(h.f64()) - 1.001));
-    let (x0, y0) = (fx.to_usize(), fy.to_usize());
+    let (fx, fy) = (clamp(x - 0.5, rl(0.0), rl(w.f64_in()) - 1.001), clamp(y - 0.5, rl(0.0), rl(h.f64_in()) - 1.001));
+    let (x0, y0) = (fx.to_usize_in(), fy.to_usize_in());
     let (tx, ty) = (fx - fx.floor(), fy - fy.floor());
     let at = |xx: usize, yy: usize| (*c.at(yy.min(h.minus(1)).times(w).plus(xx.min(w.minus(1))))).axis(ch);
     let (x1, y1) = (x0.plus(1), y0.plus(1));
@@ -2437,12 +2437,12 @@ fn bil(c: &Vec<V3>, w: usize, h: usize, x: Real, y: Real, ch: usize) -> Real {
 /// blue pulled in, about a pixel at the corners) and fine luminance grain.
 #[inline(never)]
 fn lens(c: &Vec<V3>, w: usize, h: usize, k: Real, tan_half: Real, seed: u64) -> Vec<V3> {
-    let (cx, cy) = (rl(w.f64()) * 0.5, rl(h.f64()) * 0.5);
+    let (cx, cy) = (rl(w.f64_in()) * 0.5, rl(h.f64_in()) * 0.5);
     let mut out = Vec::with_capacity(c.len());
     let mut i = 0;
     while i < c.len() {
         let (xi, yi) = (i.modulo(w), i.over(w));
-        let (x, y) = (rl(xi.f64()) + 0.5, rl(yi.f64()) + 0.5);
+        let (x, y) = (rl(xi.f64_in()) + 0.5, rl(yi.f64_in()) + 0.5);
         let (dx, dy) = (x - cx, y - cy);
         let t2 = (dx * dx + dy * dy) / (cy * cy) * tan_half * tan_half;
         let e = k * 0.002;
@@ -2484,7 +2484,7 @@ fn bloom(c: &Vec<V3>, w: usize, h: usize, k: Real, thr: Real) -> Vec<V3> {
             while i < len {
                 let a = if i > r { i.minus(r) } else { 0 };
                 let b = i.plus(r).plus(1).min(len);
-                (*cur.at_mut(l.times(ls).plus(i.times(es)))) = (*pre.at(b)).sub((*pre.at(a))).mul(rl(1.0) / b.minus(a).f64());
+                (*cur.at_mut(l.times(ls).plus(i.times(es)))) = (*pre.at(b)).sub((*pre.at(a))).mul(rl(1.0) / b.minus(a).f64_in());
                 i += 1;
             }
             l += 1;
@@ -2566,7 +2566,7 @@ fn denoise(c: &Vec<V3>, alb: &Vec<V3>, nrm: &Vec<V3>, var: &Vec<Real>, w: usize,
     let iters = 4;
     let mut it = 0;
     while it < iters {
-        let step = 1usize.lsh(it.u32());
+        let step = 1usize.lsh(it.u32_in());
         let mut next = vec![V3::zero(); n];
         {
             let cr = &cur;
@@ -2615,8 +2615,8 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
         let mut s = 0;
         while s < spp {
             rng.start((s & 0xffff_ffff) as u32);
-            let px = (x.f64() + rng.f()) / (w.f64()) * 2.0 - 1.0;
-            let py = 1.0 - (y.f64() + rng.f()) / (h.f64()) * 2.0;
+            let px = (x.f64_in() + rng.f()) / (w.f64_in()) * 2.0 - 1.0;
+            let py = 1.0 - (y.f64_in() + rng.f()) / (h.f64_in()) * 2.0;
             let (o, d) = if cam_ref.ortho {
                 let o = cam_ref
                     .pos
@@ -2628,13 +2628,13 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
                     .fwd
                     .add(cam_ref.right.mul(px * cam_ref.tan_half * aspect))
                     .add(cam_ref.up.mul(py * cam_ref.tan_half))
-                    .norm();
+                    .norm_in();
                 if cam_ref.aperture > rl(0.0) {
                     let fp = cam_ref.pos.add(dir.mul(cam_ref.focus / dir.dot(cam_ref.fwd)));
                     let r = cam_ref.aperture * 0.5 * rng.f().sqrt();
                     let phi = 2.0 * PI * rng.f();
                     let o = cam_ref.pos.add(cam_ref.right.mul(r * phi.cos())).add(cam_ref.up.mul(r * phi.sin()));
-                    (o, fp.sub(o).norm())
+                    (o, fp.sub(o).norm_in())
                 } else {
                     (cam_ref.pos, dir)
                 }
@@ -2651,14 +2651,14 @@ fn render_row(ctx_ref: &Ctx, cam_ref: &Cam, seed: u64, w: usize, h: usize, spp: 
             }
             s += 1;
         }
-        let inv = rl(1.0) / hits.max(1).f64();
+        let inv = rl(1.0) / hits.max(1).f64_in();
         (*rc.at_mut(x)) = acc.mul(inv);
         (*rc.at_mut(w.plus(x))) = aa.mul(inv);
         (*rc.at_mut(w.times(2).plus(x))) = an.mul(inv);
         // Variance of the pixel mean (luminance), packed three to a V3.
         let ml = acc.lum() * inv;
         let vv = fmax(l2 * inv - ml * ml, rl(0.0)) * inv;
-        let cv = rl(hits.f64()) / spp.f64();
+        let cv = rl(hits.f64_in()) / spp.f64_in();
         let vi = w.times(3).plus(x / 3);
         let mut cell = (*rc.at(vi));
         let mut cc = (*rc.at(vi.plus(nv)));
@@ -2716,7 +2716,7 @@ fn atrous_line(cur: &Vec<V3>, nrm: &Vec<V3>, alb: &Vec<V3>, w: usize, x: usize, 
             let xx = x.plus(j).i64().plus((dx.i64().minus(2)).times(step.i64()));
             if xx >= 0 && xx < w.i64() {
                 (*qi.at_mut(j)) = yy.times(w).plus(xx.usize());
-                bits |= 1u64.lsh(j.u32());
+                bits |= 1u64.lsh(j.u32_in());
             }
             j += 1;
         }
@@ -2812,7 +2812,7 @@ fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync + Unc
                         break;
                     }
                     let mut r = f(y);
-                    r.push(V3::splat(rl(y.f64())));
+                    r.push(V3::splat(rl(y.f64_in())));
                     rows.push(r);
                 }
                 rows
@@ -2833,7 +2833,7 @@ fn par_rows(h: usize, threads: usize, f: &(dyn Fn(usize) -> Vec<V3> + Sync + Unc
             if k < p.len() {
                 let r = p.at_mut(k);
                 if let Some(tag) = r.last() {
-                    if tag.x.to_usize() == y {
+                    if tag.x.to_usize_in() == y {
                         r.pop();
                         out.push(std::mem::take(r));
                         (*cur.at_mut(t)) = k.plus(1);

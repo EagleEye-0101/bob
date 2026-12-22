@@ -60,8 +60,15 @@ impl V3 {
     pub fn len(self) -> Real {
         self.len2().sqrt()
     }
-    #[inline(always)]
+    /// The unit vector along `self` (z when it is too short to have a direction). Out of line:
+    /// inlined, it costs some 60 bytes at each of its many calls.
+    #[inline(never)]
     pub fn norm(self) -> V3 {
+        self.norm_in()
+    }
+    /// `norm`, inlined, for hot loops (the path tracer, the booleans, per-face normals).
+    #[inline(always)]
+    pub fn norm_in(self) -> V3 {
         let l = self.len();
         if l > rl(1e-300) {
             self.mul(1.0 / l)
@@ -547,7 +554,7 @@ pub fn sort_dedup_u32(v: &mut Vec<u32>) {
         sort_dedup(&mut ks);
         v.clear();
         for k in &ks {
-            v.push((*k).u32());
+            v.push((*k).u32_in());
         }
         return;
     }

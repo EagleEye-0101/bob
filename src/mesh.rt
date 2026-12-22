@@ -259,7 +259,7 @@ impl Mesh {
     #[inline(never)]
     pub fn add_vert(&mut self, p: V3) -> u32 {
         self.verts.push(p);
-        (self.verts.len() - 1).u32()
+        (self.verts.len() - 1).u32_in()
     }
 
     pub fn append(&mut self, o: &Mesh) {
@@ -325,12 +325,21 @@ impl Mesh {
             n.z += (a.x - b.x) * (a.y + b.y);
             i += 1;
         }
-        n.norm()
+        n.norm_in()
     }
 
     /// Triangulates every face. Convex faces with collinear (T-junction)
     /// vertices are fanned from an added centroid so no triangle is degenerate.
     pub fn tri_mesh(&self) -> (Vec<V3>, Vec<[u32; 3]>) {
+        self.triangulate(false)
+    }
+
+    pub fn stl_mesh(&self) -> (Vec<V3>, Vec<[u32; 3]>) {
+        self.triangulate(true)
+    }
+
+    fn triangulate(&self, stl: bool) -> (Vec<V3>, Vec<[u32; 3]>) {
+        let mut stored = Mesh::new();
         let mut verts = self.verts.clone();
         let mut out = Vec::new();
         let ws = splits(self);
@@ -373,7 +382,31 @@ impl Mesh {
                     i += 1;
                 }
             } else {
+                let start = out.len();
                 ear_clip(self, f, &mut out);
+                if stl {
+                    // A narrow ear can flip when the STL stores its vertices as
+                    // floats. Retry just this polygon at the stored precision.
+                    let n = self.face_normal(f);
+                    let round = |x: Real| rl(crate::cli::wide_f32(x.to_f32().to_bits()));
+                    let point = |p: V3| v3(round(p.x), round(p.y), round(p.z));
+                    let mut i = start;
+                    while i < out.len() {
+                        let t = *out.at(i);
+                        let a = point(*verts.at(t[0] as usize));
+                        let b = point(*verts.at(t[1] as usize));
+                        let c = point(*verts.at(t[2] as usize));
+                        if b.sub(a).cross(c.sub(a)).dot(n) < rl(0.0) {
+                            if stored.verts.is_empty() {
+                                stored.verts = self.verts.iter().map(|v| point(*v)).collect();
+                            }
+                            while out.len() > start { out.pop(); }
+                            ear_clip(&stored, f, &mut out);
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
             }
         }
         (verts, out)
@@ -1583,7 +1616,7 @@ impl PGrid {
     }
     #[inline(never)]
     pub fn key(&self, p: V3) -> (i64, i64, i64) {
-        (((p.x / self.h).floor()).to_i64() as i64, ((p.y / self.h).floor()).to_i64() as i64, ((p.z / self.h).floor()).to_i64() as i64)
+        (((p.x / self.h).floor()).to_i64_in() as i64, ((p.y / self.h).floor()).to_i64_in() as i64, ((p.z / self.h).floor()).to_i64_in() as i64)
     }
     fn hash(k: (i64, i64, i64)) -> usize {
         let mut h = k.0.cast_unsigned().wrapping_mul(0x9E3779B97F4A7C15);

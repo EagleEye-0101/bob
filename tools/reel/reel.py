@@ -57,6 +57,21 @@ def bin_version(path):
     return parts[1] if len(parts) > 1 else "?"
 
 
+def bin_link(envdir, binary):
+    """A PATH folder where `bob` runs `binary`, and its path.
+
+    An old release and the new one are usually both named bob-linux-x86_64, so they share
+    one folder; the link is remade every time, or every later command would run the first.
+    """
+    bdir = os.path.join(envdir, os.path.basename(binary))
+    os.makedirs(bdir, exist_ok=True)
+    link = os.path.join(bdir, "bob")
+    if os.path.lexists(link):
+        os.unlink(link)
+    os.symlink(os.path.abspath(binary), link)
+    return bdir
+
+
 def clean(s):
     # No em or en dashes on screen.
     return s.replace("\u2014", ", ").replace("\u2013", "-")
@@ -352,11 +367,7 @@ class Reel:
             b = self.old_for(shot) if c.get("bin") == "old" else self.new
             if not b:
                 continue
-            bdir = os.path.join(envdir, os.path.basename(b))
-            os.makedirs(bdir, exist_ok=True)
-            link = os.path.join(bdir, "bob")
-            if not os.path.exists(link):
-                os.symlink(b, link)
+            bdir = bin_link(envdir, b)
             if c.get("bin") == "old" or (shot.get("label_versions") and "bob" in c["cmd"]):
                 lines.append(("# bob " + bin_version(b), DIM, t, False))
             env = dict(os.environ, PATH=bdir + os.pathsep + os.environ.get("PATH", ""))

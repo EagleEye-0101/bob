@@ -1,0 +1,6 @@
+# check: inv_r tilted
+# On a tilted bar the short side limits only one face of each chamfer.
+# Beveling at 1:20000 and scaling back must preserve the volume of 0.085.
+_bar = box(1,0.1,1) | rot(10,0,0)
+tilted = _bar | bevel(vertical,0.15)
+tilted_r = _bar | scale(0.00005) | bevel(vertical,0.0000075) | scale(20000)

@@ -1,0 +1,9 @@
+# expect: part A is watertight with no boundary or non-manifold edges
+# observed: watertight=False nm=0 b=8
+# check: wt A
+# fuzz seed=3473 mode=random scale=1
+_o1 = cyl(0.75, 1.75, segs=4, axis=x, at=(0.75, 0, -0.75)) | radial(3, r=0.5)
+_o2 = _o1 | shell(0.1, open_top=false)
+_o3 = box(0.75, 1.25, 0.5, at=(0, 0, 0))
+_o4 = _o2 | cut(_o3)
+A = _o4

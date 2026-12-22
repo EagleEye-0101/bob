@@ -151,6 +151,7 @@ def test_protocol(c):
     check(r.get("error", {}).get("code") == -32022, "unsupported version gives -32022")
     check(c.request("nope/nope").get("error", {}).get("code") == -32601, "unknown method gives -32601")
     check(c.call("nope", {}).get("error", {}).get("code") == -32602, "unknown tool gives -32602")
+    check(c.call(["spec"], {}).get("error", {}).get("code") == -32602, "a non-string tool name gives -32602")
     c.p.stdin.write(b"{not json\n")
     c.p.stdin.flush()
     check(c.q.get(timeout=10).get("error", {}).get("code") == -32700, "bad JSON gives -32700")
@@ -261,6 +262,16 @@ def test_batch(c, d):
     check(r["result"]["isError"] and "no top-level" in body(r), "batch: an unknown variable is an error")
     r = c.call("eval", {"scripts": {"../x": sized}, "cwd": d})
     check(r["result"]["isError"], "batch: a name with a path is refused")
+    r = c.call("eval", {"scripts": {"cup": JOINED}, "cwd": d})
+    lines = body(r).splitlines()
+    check(not r["result"]["isError"] and lines[0] == "1/1 ok" and json.loads(lines[1])["name"] == "cup",
+          "batch: one script in scripts is still reported as JSON")
+    r = c.call("eval", {"scripts": {"cup": JOINED}, "ext": ["stl"], "cwd": d})
+    check(not r["result"]["isError"] and os.path.isfile(os.path.join(d, "cup.stl")),
+          "batch: ext without out_dir writes next to the working directory")
+    r = c.call("eval", {"scripts": {"cup": JOINED}, "out_dir": "dots", "ext": [".stl"], "cwd": d})
+    check(os.path.join(d, "dots", "<name>.stl") in body(r) and "..stl" not in body(r),
+          "batch: the files hint has no doubled dot")
 
 
 def test_timeout_and_cancel(d):
@@ -355,6 +366,27 @@ def test_preview_edges():
           "png: weight the last pixel by alpha over the full source area")
 
 
+def test_set_values():
+    m = load_server()
+    check(m.bob_value('a"b') == "'a\"b'", "sets: a value with a double quote uses single quotes")
+    check(m.bob_value("a'b") == '"a\'b"', "sets: a value with a single quote uses double quotes")
+    try:
+        m.bob_value("a'\"b")
+        check(False, "sets: a value with both quotes is a tool error")
+    except m.ToolError:
+        check(True, "sets: a value with both quotes is a tool error")
+
+
+def test_bad_workdir(d):
+    bad = os.path.join(d, "notadir")
+    open(bad, "w").close()
+    c = Client({"BOB_MCP_DIR": bad})
+    r = c.call("eval", {"script": "x = 1"})
+    c.close()
+    check(r["result"]["isError"] and "internal error" not in body(r) and bad in body(r),
+          "a working directory that is a file is a tool error")
+
+
 def test_windows_paths(d):
     m = load_server()
     cwd = r"C:\Users\ann\proj"
@@ -415,6 +447,8 @@ def main():
         test_cancel_before_worker_starts()
         test_thin_png_shrink(d)
         test_preview_edges()
+        test_set_values()
+        test_bad_workdir(d)
         test_windows_paths(d)
     finally:
         shutil.rmtree(d, ignore_errors=True)

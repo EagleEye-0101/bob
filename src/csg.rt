@@ -46,12 +46,12 @@ impl Poly {
         if n.len() < rl(1e-20) {
             return None;
         }
-        let n = n.norm();
+        let n = n.norm_in();
         let mut c = V3::zero();
         for p in &v {
             c = c.add(*p);
         }
-        c = c.mul(rl(1.0) / k.f64());
+        c = c.mul(rl(1.0) / k.f64_in());
         Some(Poly { w: n.dot(c), n, v, id: u32::MAX, tag: 0 })
     }
     #[inline(never)]
@@ -328,7 +328,7 @@ impl Bsp {
                     for v in &p.v {
                         c = c.add(*v);
                     }
-                    c = c.mul(rl(1.0) / p.v.len().f64());
+                    c = c.mul(rl(1.0) / p.v.len().f64_in());
                     if self.point_outside(nid, c) {
                         out.push(p);
                     } else {
@@ -392,7 +392,7 @@ fn to_polys(m: &Mesh) -> Vec<(Poly, usize)> {
             let mut idx = Vec::new();
             let mut i = 0;
             while i < f.len() {
-                idx.push(i.u32());
+                idx.push(i.u32_in());
                 i += 1;
             }
             single.faces.push(idx);
@@ -510,7 +510,7 @@ impl Grid {
             n += 1;
         }
         let ext = hi.sub(lo).max(V3::splat(rl(1e-9)));
-        let cell = v3(ext.x / n.f64(), ext.y / n.f64(), ext.z / n.f64());
+        let cell = v3(ext.x / n.f64_in(), ext.y / n.f64_in(), ext.z / n.f64_in());
         let mut g = Grid { lo, cell, n, cells: lists(n.times(n).times(n)), boxes };
         let mut i = 0;
         while i < g.boxes.len() {
@@ -523,7 +523,7 @@ impl Grid {
                 while y <= y1 {
                     let mut x = x0;
                     while x <= x1 {
-                        (*g.cells.at_mut((z.times(n).plus(y)).times(n).plus(x))).push(i.u32());
+                        (*g.cells.at_mut((z.times(n).plus(y)).times(n).plus(x))).push(i.u32_in());
                         x = x.plus(1);
                     }
                     y = y.plus(1);
@@ -540,17 +540,17 @@ impl Grid {
             let k = ((v - lo) / c).floor();
             if k < rl(0.0) {
                 0
-            } else if k >= rl(self.n.f64()) {
+            } else if k >= rl(self.n.f64_in()) {
                 self.n.minus(1)
             } else {
-                k.to_usize()
+                k.to_usize_in()
             }
         };
         (f(p.x, self.lo.x, self.cell.x), f(p.y, self.lo.y, self.cell.y), f(p.z, self.lo.z, self.cell.z))
     }
     #[inline(never)]
     fn any_overlap(&self, lo: V3, hi: V3, pad: Real) -> bool {
-        if !boxes_overlap(lo, hi, self.lo, self.lo.add(self.cell.mul(rl(self.n.f64()))), pad) {
+        if !boxes_overlap(lo, hi, self.lo, self.lo.add(self.cell.mul(rl(self.n.f64_in()))), pad) {
             return false;
         }
         let (x0, y0, z0) = self.coord(lo.sub(V3::splat(pad)));
@@ -584,7 +584,7 @@ pub fn inside(p: V3, tris: &Vec<(V3, V3, V3)>) -> bool {
     let dirs = [vf(0.5773502, 0.5773503, 0.5773504), vf(-0.31, 0.83, -0.46), vf(0.71, -0.29, 0.64)];
     let mut votes = 0;
     for d0 in dirs.iter() {
-        let d = d0.norm();
+        let d = d0.norm_in();
         let mut cnt = 0;
         for (a, b, c) in tris {
             let e1 = b.sub(*a);
@@ -671,7 +671,7 @@ fn classify(m: &Mesh, polys: &Vec<(Poly, usize)>, other_grid: &Grid, other_tris:
                 for v in &p.v {
                     c = c.add(*v);
                 }
-                c = c.mul(rl(1.0) / p.v.len().f64());
+                c = c.mul(rl(1.0) / p.v.len().f64_in());
                 (*comp_state.at_mut(r)) = if inside(c, other_tris) { 1 } else { 2 };
             }
             (*ins.at_mut(i)) = (*comp_state.at(r)) == 1;
@@ -741,7 +741,7 @@ fn boolean_near(a: &mut Mesh, b: &Mesh, op: Op) -> Result<(), bool> {
     let mut outer = flags(nv, false);
     let (mut p, ray) = near_split(a, blo, bhi, 1e-6 * scale, ahi.sub(alo).max(V3::splat(rl(1e-9))).len(), &mut outer).ok_or(false)?;
     p.verts = std::mem::take(&mut a.verts);
-    let polys = local_polys(&p, b, op, &ray, scale);
+    let polys = local_polys(&p, b, op, &ray, scale, false);
     a.verts = std::mem::take(&mut p.verts);
     discard(ray);
     // The corners of p on faces that stay go first in r, so that the weld keeps them in
@@ -780,7 +780,7 @@ fn boolean_near(a: &mut Mesh, b: &Mesh, op: Op) -> Result<(), bool> {
             h
         } else {
             n = n.plus(1);
-            n.minus(1).u32()
+            n.minus(1).u32_in()
         });
         j += 1;
     }
@@ -949,9 +949,18 @@ fn open_dir(fs: &Vec<Vec<u32>>, o: &mut Vec<u64>) -> bool {
 fn boolean_try(a: &Mesh, b: &Mesh, op: Op, retry: bool) -> Mesh {
     let (mut r, closed) = boolean_checked(a, b, op);
     split_nonmanifold(&mut r);
-    // Last, rather than leave a hole: the tool nudged by 1e-5 of its size, which breaks exact
-    // coincidences such as a bent tube and its mirror image crossing on the mirror plane.
     if retry && !closed && !is_watertight(&r) && is_watertight(a) && is_watertight(b) {
+        // Before moving the tool, try joining cut endpoints at the scale
+        // of the parts. The usual tolerance can erase a short cap segment
+        // on a tiny extrusion while the wall keeps its matching edge.
+        if let Some(mut local) = boolean_regions(a, b, op, true) {
+            if is_watertight(&local) {
+                split_nonmanifold(&mut local);
+                return local;
+            }
+        }
+        // Last, rather than leave a hole: the tool nudged by 1e-5 of its size, which breaks exact
+        // coincidences such as a bent tube and its mirror image crossing on the mirror plane.
         let (lo, hi) = b.bbox();
         let n = boolean_try(a, &b.transformed(&Mat::translate(vf(0.31, 0.57, 0.76).mul(1e-5 * hi.sub(lo).len()))), op, false);
         if is_watertight(&n) {
@@ -1046,15 +1055,15 @@ fn boolean_impl(a: &Mesh, b: &Mesh, op: Op) -> Mesh {
     let pad = 1e-6 * scale;
     let mut pa = to_polys(a);
     let mut pb = to_polys(b);
-    let na = pa.len().u32();
+    let na = pa.len().u32_in();
     let mut i = 0;
     while i < pa.len() {
-        pa[i].0.id = i.u32();
+        pa[i].0.id = i.u32_in();
         i += 1;
     }
     let mut i = 0;
     while i < pb.len() {
-        pb[i].0.id = na.plus(i.u32());
+        pb[i].0.id = na.plus(i.u32_in());
         i += 1;
     }
     let grid_a = Grid::new(pa.iter().map(|p| poly_box(&p.0)).collect());
@@ -1340,8 +1349,8 @@ fn convex_merge(tris: Vec<Vec<usize>>, pts: &Vec<(Real, Real)>) -> Vec<Vec<usize
         let t = &polys[i];
         let mut k = 0;
         while k < 3 {
-            let a = (*t.at(k)).u32();
-            let b = (*t.at((k + 1) % 3)).u32();
+            let a = (*t.at(k)).u32_in();
+            let b = (*t.at((k + 1) % 3)).u32_in();
             ks.push(if a < b { pkey(a, b) } else { pkey(b, a) });
             k += 1;
         }
@@ -1525,7 +1534,7 @@ fn ring_shape(r: &Vec<V3>) -> (V3, bool) {
         n.z += (a.x - b.x) * (a.y + b.y);
         i += 1;
     }
-    let n = n.norm();
+    let n = n.norm_in();
     let mut i = 0;
     while i < k {
         let a = (*r.at(i));
@@ -1965,7 +1974,7 @@ fn split_fans(m: &mut Mesh, radial: bool, orig: &mut Option<Mesh>) -> bool {
             let p = (*m.verts.at((*cv.at(ci)) as usize));
             m.add_vert(p)
         } else {
-            (*copy.at(l)).u32()
+            (*copy.at(l)).u32_in()
         };
         (*copy.at_mut(j)) = nv as usize;
         let (fi, i) = (*corners.at(ci));
@@ -2027,16 +2036,16 @@ fn pair_radial(m: &Mesh, dcount: &Vec<usize>, corners: &Vec<(usize, usize)>, par
     while r < sk.len() {
         let (f0, f1) = key_range(&sk, (*sk.at(r)));
         r = f1;
-        let a = ((*sk.at(f0)) >> 32).u32();
+        let a = ((*sk.at(f0)) >> 32).u32_in();
         let b = ((*sk.at(f0)) & 0xffff_ffff) as u32;
         if a > b {
             continue;
         }
         let (b0, b1) = key_range(&sk, pkey(b, a));
         let pa = (*m.verts.at(a as usize));
-        let d = (*m.verts.at(b as usize)).sub(pa).norm();
+        let d = (*m.verts.at(b as usize)).sub(pa).norm_in();
         let u = if d.x.abs() < rl(0.9) { v3(rl(1.0), rl(0.0), rl(0.0)) } else { v3(rl(0.0), rl(1.0), rl(0.0)) };
-        let u = u.sub(d.mul(u.dot(d))).norm();
+        let u = u.sub(d.mul(u.dot(d))).norm_in();
         let w = d.cross(u);
         // Angle of each face around the edge; corners f0..f1 run a->b.
         let mut ks: Vec<u64> = Vec::new();
@@ -2147,11 +2156,11 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
             i += 1;
         }
     }
-    let h = fmax(total / fmax(rl(count.f64()), rl(1.0)), eps * 16.0);
+    let h = fmax(total / fmax(rl(count.f64_in()), rl(1.0)), eps * 16.0);
     let mut grid = PGrid::new(h);
     let mut i = 0;
     while i < n {
-        grid.insert(m.verts[i], i.u32());
+        grid.insert(m.verts[i], i.u32_in());
         i += 1;
     }
     let verts = &m.verts;
@@ -2320,7 +2329,7 @@ pub fn fix_tjunctions(m: &mut Mesh, eps: Real) {
             // allocation out of line); the rest stays.
             let (i, j) = cut;
             if j.minus(i) > 3 {
-                let mut a = iota32((j.minus(i).minus(1)).u32());
+                let mut a = iota32((j.minus(i).minus(1)).u32_in());
                 for x in a.iter_mut() {
                     *x = (*nf.at(i.plus(1).plus(*x as usize)));
                 }
@@ -2397,8 +2406,8 @@ impl RayGrid {
             n += 1;
         }
         let ext = hi.sub(lo).max(V3::splat(rl(1e-9)));
-        let cy = ext.y / n.f64();
-        let cz = ext.z / n.f64();
+        let cy = ext.y / n.f64_in();
+        let cz = ext.z / n.f64_in();
         // Two passes: count each cell's triangles, then place them.
         let nn = n.times(n);
         let mut start: Vec<usize> = vec![0; nn.plus(1)];
@@ -2497,10 +2506,10 @@ fn cell_of(v: Real, lo: Real, c: Real, n: usize) -> usize {
     let k = ((v - lo) / c).floor();
     if k < rl(0.0) {
         0
-    } else if k >= rl(n.f64()) {
+    } else if k >= rl(n.f64_in()) {
         n.minus(1)
     } else {
-        k.to_usize()
+        k.to_usize_in()
     }
 }
 
@@ -2546,7 +2555,7 @@ fn split_local(mut p: Poly, others: &Vec<&Poly>, eps: Real, seps: Real) -> Vec<P
                 while e < k {
                     let a = q.v[e];
                     let b = q.v[(e + 1) % k];
-                    let en = b.sub(a).cross(q.n).norm(); // outward edge normal
+                    let en = b.sub(a).cross(q.n).norm_in(); // outward edge normal
                     let ep = Plane { n: en, w: en.dot(a) };
                     let mut keep_in: Vec<Poly> = Vec::new();
                     for r in rest {
@@ -2656,7 +2665,7 @@ fn centroid(p: &Poly) -> V3 {
         for v in &p.v {
             s = s.add(*v);
         }
-        s.mul(rl(1.0) / k.f64())
+        s.mul(rl(1.0) / k.f64_in())
     }
 }
 
@@ -2674,33 +2683,35 @@ pub fn try_local_boolean(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
 
 /// Exact local boolean. None if the inputs are unsuitable.
 fn boolean_local(a: &Mesh, b: &Mesh, op: Op) -> Option<Mesh> {
+    boolean_regions(a, b, op, false)
+}
+
+fn boolean_regions(a: &Mesh, b: &Mesh, op: Op, relative: bool) -> Option<Mesh> {
     let (alo, ahi) = a.bbox();
     let (blo, bhi) = b.bbox();
     let scale = 1.0 + ahi.sub(alo).len() + bhi.sub(blo).len();
-    Some(from_polys(local_polys(a, b, op, &RayGrid::new(a), scale), &a.mat, a.smooth, rl(0.0), Vec::new()))
+    Some(from_polys(local_polys(a, b, op, &RayGrid::new(a), scale, relative), &a.mat, a.smooth, rl(0.0), Vec::new()))
 }
 
 /// The faces of the local boolean, with `ray_a` for points inside a.
-fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real) -> Vec<Poly> {
+fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real, relative: bool) -> Vec<Poly> {
     let eps = 1e-9 * scale;
-    // Join cut endpoints relative to the parts. The extra metre in scale
-    // can erase a short segment on a small cap while the wall keeps its edge.
-    let tol = 1e-8 * (scale - 1.0);
+    let tol = if relative { 1e-8 * (scale - 1.0) } else { eps * 10.0 };
     let pad = 1e-7 * scale;
     // Splitting snaps points within EPS of a plane onto it; below a metre that is scaled down
     // with the parts, or small parts (a 3 cm tube) leave cracks where they cross.
     let seps = EPS * fmin(rl(1.0), scale - 1.0);
     let mut pa = to_polys(a);
     let mut pb = to_polys(b);
-    let na = pa.len().u32();
+    let na = pa.len().u32_in();
     let mut i = 0;
     while i < pa.len() {
-        pa[i].0.id = i.u32();
+        pa[i].0.id = i.u32_in();
         i += 1;
     }
     let mut i = 0;
     while i < pb.len() {
-        pb[i].0.id = na.plus(i.u32());
+        pb[i].0.id = na.plus(i.u32_in());
         i += 1;
     }
     let boxes_a: Vec<(V3, V3)> = pa.iter().map(|p| poly_box(&p.0)).collect();
@@ -2839,7 +2850,7 @@ fn local_polys(a: &Mesh, b: &Mesh, op: Op, ray_a: &RayGrid, scale: Real) -> Vec<
 impl Grid {
     fn query(&self, lo: V3, hi: V3, pad: Real, out: &mut Vec<u32>) {
         out.clear();
-        if !boxes_overlap(lo, hi, self.lo, self.lo.add(self.cell.mul(rl(self.n.f64()))), pad) {
+        if !boxes_overlap(lo, hi, self.lo, self.lo.add(self.cell.mul(rl(self.n.f64_in()))), pad) {
             return;
         }
         let (x0, y0, z0) = self.coord(lo.sub(V3::splat(pad)));
@@ -2897,7 +2908,7 @@ fn face_region(p: &Poly, crossing: &Vec<&Poly>, keep_outside: bool, keep_same: b
     while i < k {
         let a = p.v[i];
         let b = p.v[(i + 1) % k];
-        let n = b.sub(a).cross(np).norm();
+        let n = b.sub(a).cross(np).norm_in();
         en.push((n, n.dot(a)));
         i += 1;
     }
@@ -3110,7 +3121,7 @@ fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real) -> Option<Ve
             }
             x = x.plus(1);
         }
-        let id = pts.len().u32();
+        let id = pts.len().u32_in();
         pts.push(v);
         grid.insert(v, id);
         id
@@ -3133,7 +3144,7 @@ fn chain_region(edges: Vec<(V3, V3)>, np: V3, eps: Real, tol: Real) -> Option<Ve
         sort_dedup(&mut ks);
         de0.clear();
         for k in &ks {
-            de0.push(((*k >> 32).u32(), (*k & 0xffff_ffff) as u32));
+            de0.push(((*k >> 32).u32_in(), (*k & 0xffff_ffff) as u32));
         }
     }
     let mut de: Vec<(u32, u32)> = Vec::with_capacity(de0.len());

@@ -101,9 +101,9 @@ The release program is a 64-bit Linux binary. Its compiler targets x86-64 Linux.
 
 ## What are the system requirements?
 
-- One static Linux x86-64 binary, 1,150,624 bytes, no shared libraries and no extra data files.
+- One static Linux x86-64 binary, 1,105,600 bytes, no shared libraries and no extra data files.
 - Modeling is light. On Bob's published benchmark set (4-core machine) peak memory
-  was 1.99 MB on average, and 1.2–4.8 MB per part.
+  was 1.88 MB on average, and 1.1–4.7 MB per part.
 - The release renderer is a CPU path tracer. It uses every core by default (`render(threads=)`
   overrides that, up to 256). A 1280×720 still takes from a few seconds to a couple of minutes,
   depending on the scene and the machine. Image size is at most 8,192×4,096 pixels in all.
