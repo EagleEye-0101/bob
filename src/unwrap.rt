@@ -6,7 +6,8 @@
 // squares conformal map (Levy et al., SIGGRAPH 2002), and the pieces are
 // packed into the unit square, `margin` apart.
 
-use crate::conv::ToI64;
+use crate::at::cold::{At, AtMut};
+use crate::conv::{Strict, ToI64};
 use crate::math::*;
 use crate::mesh::*;
 use crate::real::{rl, Real};
