@@ -292,7 +292,7 @@ fn island(s: u32, tris: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut 
             let mut a_i = 0;
             while a_i < pairs.len() && !done {
                 let p = pairs[a_i];
-                let (u, w) = if l1.is_empty() { (l0[n * p[0] / p[1]], l0[n * p[2] / p[3]]) } else { (l0[0], l1[0]) };
+                let (u, w) = if l1.is_empty() { ((*l0.at(n * p[0] / p[1])), (*l0.at(n * p[2] / p[3]))) } else { ((*l0.at(0)), (*l1.at(0))) };
                 if u != w {
                     if let Some(path) = path_between(&lt, seam, &pos, u, w) {
                         for h in &path {
