@@ -162,11 +162,12 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
         } else if kind == 2 {
             // The map folded: cut the piece in two, or every triangle apart.
             let mut comps: Vec<Vec<u32>> = Vec::new();
+            let mut cut = false;
             if piece.len() > 4 {
-                split_in_half(&piece, &ts, &vs, &mut seam, &twin, &mut loop_of);
+                cut = split_in_half(&piece, &ts, &vs, &mut seam, &twin, &mut loop_of);
                 comps = components(&piece, &seam, &twin);
             }
-            if comps.len() > 1 {
+            if cut && !comps.is_empty() {
                 for c in comps {
                     todo.put(c);
                 }
@@ -191,16 +192,6 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
                 }
             } else {
                 todo.put(piece);
-            }
-        }
-        // Reset the scratch entries of the piece's half-edges and triangles.
-        for t in &piece {
-            let t = *t as usize;
-            (*loc_of.at_mut(t)) = NONE;
-            let mut k = 0;
-            while k < 3 {
-                (*loop_of.at_mut(t.times(3).plus(k))) = NONE;
-                k += 1;
             }
         }
     }
@@ -747,7 +738,7 @@ fn components(piece: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>) -> Vec<Vec<u3
 /// Cuts a piece along a path between two far border vertices, so that the
 /// pieces after it are smaller and their maps have less room to fold.
 #[inline(never)]
-fn split_in_half(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Vec<bool>, twin: &Vec<u32>, loop_of: &mut Vec<u32>) {
+fn split_in_half(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Vec<bool>, twin: &Vec<u32>, loop_of: &mut Vec<u32>) -> bool {
     let nf = piece.len();
     let mut lt: Vec<[u32; 3]> = room(nf);
     let mut tri0: Vec<u32> = room(nf);
@@ -772,15 +763,15 @@ fn split_in_half(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut 
     }
     let nloops = match border(&tri0, seam, twin, loop_of) {
         Ok(n) => n,
-        Err(_) => return,
+        Err(_) => return false,
     };
     if nloops == 0 {
-        return;
+        return false;
     }
     let ring = ring_verts(&tri0, seam, twin, loop_of, 0, ts, &vmap);
     let n = ring.len();
     if n < 4 {
-        return;
+        return false;
     }
     let mut boundary: Vec<bool> = filled(nloc, false);
     for v in &ring {
@@ -814,9 +805,7 @@ fn split_in_half(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut 
         }
         a_i += 1;
     }
-    for v in &ring {
-        (*vmap.at_mut(*v as usize)) = NONE;
-    }
+    cut
 }
 
 /// The least squares conformal map of the piece, pinned at vertices
