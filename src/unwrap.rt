@@ -167,14 +167,14 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
                 }
             } else {
                 for t in &piece {
-                    let t = *t;
+                    let ti = *t as usize;
                     let mut k = 0;
                     while k < 3 {
-                        (*seam.at_mut(t.times(3).plus(k))) = true;
+                        (*seam.at_mut(ti.times(3).plus(k))) = true;
                         k += 1;
                     }
                     let mut one: Vec<u32> = Vec::new();
-                    one.put(t);
+                    one.put(*t);
                     todo.put(one);
                 }
             }
