@@ -392,6 +392,37 @@ class Unwrap(unittest.TestCase):
             self.assertGreaterEqual(gap, 0.9 * mg, f"margin {mg} delivered {gap}")
         self.assertAlmostEqual(gaps[0.05] / gaps[0.01], 5, delta=1.0)
 
+    def test_no_overlap(self):
+        # No two islands overlap in UV space.
+        def sat(t1, t2):
+            for tri in (t1, t2):
+                for k in range(3):
+                    a, b = tri[k], tri[(k + 1) % 3]
+                    nx, ny = -(b[1] - a[1]), b[0] - a[0]
+                    p1 = [nx * (p[0] - a[0]) + ny * (p[1] - a[1]) for p in t1]
+                    p2 = [nx * (p[0] - a[0]) + ny * (p[1] - a[1]) for p in t2]
+                    if max(p1) < min(p2) - 1e-12 or max(p2) < min(p1) - 1e-12:
+                        return False
+            return True
+        for expr in ("torus(0.5, 0.2) | unwrap()", "sphere(1) | unwrap()", "box(1, 1, 1) | unwrap()"):
+            m = self.mesh(expr)
+            charts, _ = m.charts()
+            of = {}
+            for ci, group in enumerate(charts):
+                for ti in group:
+                    of[ti] = ci
+            n = len(m.tris)
+            uvs = [m.uv_tri(t) for t in range(n)]
+            bbs = [(min(u for u, v in q), min(v for u, v in q), max(u for u, v in q), max(v for u, v in q)) for q in uvs]
+            for i in range(n):
+                for j in range(i + 1, n):
+                    if of[i] == of[j]:
+                        continue
+                    a, b = bbs[i], bbs[j]
+                    if a[0] > b[2] or b[0] > a[2] or a[1] > b[3] or b[1] > a[3]:
+                        continue
+                    self.assertFalse(sat(uvs[i], uvs[j]), f"{expr}: islands overlap at triangles {i} and {j}")
+
     def test_bad_angle(self):
         pipe = self.dir / "t.pipe"
         pipe.write_text("p = sphere(1) | unwrap(angle=-45)\n")
