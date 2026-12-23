@@ -894,6 +894,21 @@ fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>, i0: usize, i1: usize
     for v in 0..n {
         uvs.put(v3((*full.at(v.times(2))), (*full.at(v.times(2).plus(1))), rl(0.0)));
     }
+    // A map mirrored as a whole folds every triangle: turn it face up first.
+    let mut sarea = rl(0.0);
+    for t in 0..nf {
+        let c = *lt.at(t);
+        let (q0, q1, q2) = ((*uvs.at(c[0] as usize)), (*uvs.at(c[1] as usize)), (*uvs.at(c[2] as usize)));
+        sarea += (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
+    }
+    let mut m = 0;
+    if sarea < rl(0.0) {
+        while m < n {
+            let q = (*uvs.at(m));
+            (*uvs.at_mut(m)) = v3(-q.x, q.y, rl(0.0));
+            m = m.plus(1);
+        }
+    }
     // No triangle may fold: a fold is a mirrored piece of the map.
     let mut flips = 0u32;
     for t in 0..nf {
@@ -917,8 +932,12 @@ fn apply_a(x: &Vec<Real>, lt: &Vec<[u32; 3]>, geo: &Vec<[Real; 4]>, var: &Vec<u3
             (*full.at_mut(i)) = (*x.at(j));
         }
     }
-    let r = a_full(&full, lt, geo, var);
+    let mut r = a_full(&full, lt, geo, var);
     discard(full);
+    // A whisper of the identity keeps the system solvable on needle triangles.
+    for j in 0..x.len() {
+        (*r.at_mut(j)) += rl(1e-9) * (*x.at(j));
+    }
     r
 }
 
