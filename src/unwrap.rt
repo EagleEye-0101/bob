@@ -8,7 +8,7 @@
 // apart. A piece whose map would fold is cut further and tried again.
 
 use crate::at::cold::{At, AtMut};
-use crate::conv::{Strict, ToI64, ToU32};
+use crate::conv::{Strict, ToI64, ToU32, ToUsize};
 use crate::math::*;
 use crate::mesh::*;
 use crate::real::{rl, Real};
@@ -460,6 +460,391 @@ fn path_from(lt: &Vec<[u32; 3]>, prev: &Vec<u32>, src: u32, dst: u32) -> Option<
 
 /// One step of a piece: its box when it lays flat, or a cut made (0 flat,
 /// 1 cut, 2 folded, to be cut more by the caller).
+/// Length-shortest paths over the piece from `root0`, across uncut edges, with
+/// the vertices of `blocked` left out (but for the root): each vertex's
+/// distance and the half-edge it was reached by.
+#[inline(never)]
+fn dijkstra(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, adj: &Vec<Vec<u32>>, pos: &Vec<V3>, root0: u32, blocked: &Vec<bool>) -> (Vec<Real>, Vec<u32>) {
+    let n = adj.len();
+    let mut dist: Vec<Real> = filled(n, rl(1e300));
+    let mut prev: Vec<u32> = filled(n, NONE);
+    let mut done: Vec<bool> = filled(n, false);
+    (*dist.at_mut(root0 as usize)) = rl(0.0);
+    let mut step = 0;
+    while step < n {
+        // The nearest vertex not yet settled.
+        let mut u = NONE;
+        let mut du = rl(1e300);
+        for v in 0..n {
+            if !(*done.at(v)) && (*dist.at(v)) < du {
+                du = (*dist.at(v));
+                u = v.u32_in();
+            }
+        }
+        if u == NONE {
+            step = n;
+        } else {
+            let uu = u as usize;
+            (*done.at_mut(uu)) = true;
+            for h in adj.at(uu) {
+                let hh = *h as usize;
+                let ge = (*tri0.at(hh / 3)) as usize * 3 + hh % 3;
+                if !(*seam.at(ge)) {
+                    let (x, y) = ((*lt.at(hh / 3))[hh % 3], (*lt.at(hh / 3))[(hh % 3 + 1) % 3]);
+                    let v = (if x as usize == uu { y } else { x }) as usize;
+                    if !(*done.at(v)) && !blocked.get(v).map_or(false, |b| *b) {
+                        let nd = du + (*pos.at(uu)).sub((*pos.at(v))).len();
+                        let d = (*dist.at(v));
+                        // Ties (a symmetric part has many) go to the lower
+                        // half-edge, so a moved part cuts the same way.
+                        let tie = fmax(nd - d, d - nd) <= rl(1e-9);
+                        if nd < d - rl(1e-9) || (tie && hh.u32_in() < (*prev.at(v))) {
+                            (*dist.at_mut(v)) = nd;
+                            (*prev.at_mut(v)) = hh.u32_in();
+                        }
+                    }
+                }
+            }
+            step = step.plus(1);
+        }
+    }
+    (dist, prev)
+}
+
+/// The genus of a connected orientable piece with `chi` and `b` borders, or
+/// None when they cannot be those of one.
+#[inline(never)]
+fn genus_of(chi: i64, b: usize) -> Option<usize> {
+    let k = (2i64).minus(chi).minus(b.i64());
+    if k < 0i64 || k.modulo(2i64) != 0i64 {
+        return None;
+    }
+    Some((k.over(2i64)).usize())
+}
+
+/// Cuts the edge of local half-edge `h` on both sides, if it is not cut yet.
+/// Whether this call cut anything.
+#[inline(never)]
+fn cut_edge(seam: &mut Vec<bool>, twin: &Vec<u32>, tri0: &Vec<u32>, h: usize) -> bool {
+    let ge = (*tri0.at(h / 3)) as usize * 3 + h % 3;
+    let tw = (*twin.at(ge));
+    if *seam.at(ge) || (tw != NONE && *seam.at(tw as usize)) {
+        return false;
+    }
+    mark(seam, twin, tri0, h.u32_in(), true);
+    true
+}
+
+/// The shortest path tree of the piece from a border vertex: the root, the
+/// half-edge each vertex was reached by, and the tree's half-edges, both ways.
+#[inline(never)]
+fn primal_tree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, adj: &Vec<Vec<u32>>, loc_of: &Vec<u32>, boundary: &Vec<bool>, pos: &Vec<V3>) -> (u32, Vec<u32>, Vec<bool>) {
+    let nf = lt.len();
+    let mut root0 = 0u32;
+    let mut seen = false;
+    for v in 0..boundary.len() {
+        if !seen && *boundary.at(v) {
+            root0 = v.u32_in();
+            seen = true;
+        }
+    }
+    let none: Vec<bool> = Vec::new();
+    let (dist, prev) = dijkstra(lt, tri0, seam, adj, pos, root0, &none);
+    discard(dist);
+    let mut in_t: Vec<bool> = filled(nf.times(3), false);
+    for v in 0..prev.len() {
+        let h = (*prev.at(v));
+        if h != NONE {
+            (*in_t.at_mut(h as usize)) = true;
+            let ge = (*tri0.at(h as usize / 3)) as usize * 3 + h as usize % 3;
+            let tw = (*twin.at(ge));
+            if tw != NONE {
+                let l2 = (*loc_of.at(tw as usize / 3)) as usize * 3 + tw as usize % 3;
+                (*in_t.at_mut(l2)) = true;
+            }
+        }
+    }
+    (root0, prev, in_t)
+}
+
+/// A maximum spanning tree of the piece's dual - one cap per border loop -
+/// over the edges the primal tree does not cross, and the leftover edges: the
+/// basis of its handle loops when the counts come out right (2 per handle).
+#[inline(never)]
+fn dual_cotree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, loop_of: &Vec<u32>, loc_of: &Vec<u32>, pos: &Vec<V3>, in_t: &Vec<bool>, b: usize, genus: usize) -> Vec<u32> {
+    let nf = lt.len();
+    let mut da: Vec<u32> = Vec::new();
+    let mut db: Vec<u32> = Vec::new();
+    let mut dh: Vec<u32> = Vec::new();
+    let mut dk: Vec<u64> = Vec::new();
+    for h in 0..nf.times(3) {
+        if !(*in_t.at(h)) {
+            let ge = (*tri0.at(h / 3)) as usize * 3 + h % 3;
+            let c = *lt.at(h / 3);
+            let (a, bb) = (c[h % 3], c[(h % 3 + 1) % 3]);
+            let w = (*pos.at(a as usize)).sub((*pos.at(bb as usize))).len();
+            if !(*seam.at(ge)) && (*twin.at(ge)) != NONE {
+                let tw = (*twin.at(ge)) as usize;
+                let h2 = (*loc_of.at(tw / 3)) as usize * 3 + tw % 3;
+                if h < h2 {
+                    da.put((h / 3).u32_in());
+                    db.put((tw / 3).u32_in());
+                    dh.put(h.u32_in());
+                    dk.put(fkey(rl(0.0) - w));
+                }
+            } else if *seam.at(ge) {
+                da.put((h / 3).u32_in());
+                db.put((nf.plus((*loop_of.at(ge)) as usize)).u32_in());
+                dh.put(h.u32_in());
+                dk.put(fkey(rl(0.0) - w));
+            }
+        }
+    }
+    let ord = sort_order(&dk);
+    let mut par: Vec<usize> = iota(nf.plus(b));
+    let mut leftover: Vec<u32> = Vec::new();
+    let mut picked = 0usize;
+    for i in 0..ord.len() {
+        let oi = (*ord.at(i));
+        let ra = root(&mut par, (*da.at(oi)) as usize);
+        let rb = root(&mut par, (*db.at(oi)) as usize);
+        if ra != rb {
+            join(&mut par, ra, rb);
+            picked = picked.plus(1);
+        } else {
+            leftover.put((*dh.at(oi)));
+        }
+    }
+    discard(ord);
+    discard(par);
+    discard(da);
+    discard(db);
+    discard(dh);
+    discard(dk);
+    let mut out: Vec<u32> = Vec::new();
+    if picked == nf.plus(b).minus(1) && leftover.len() == genus.times(2) {
+        out = leftover;
+    } else {
+        discard(leftover);
+    }
+    out
+}
+
+/// Cuts a basis of handle loops of the piece (the greedy homotopy basis of
+/// Erickson and Whittlesey), so that its genus drops to 0. Whether anything
+/// was cut.
+#[inline(never)]
+fn cut_genus(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &mut Vec<bool>, twin: &Vec<u32>, loop_of: &mut Vec<u32>, loc_of: &Vec<u32>, pos: &Vec<V3>, adj: &Vec<Vec<u32>>, boundary: &Vec<bool>, b: usize, genus: usize) -> bool {
+    let nf = lt.len();
+    let (root0, prev, in_t) = primal_tree(lt, tri0, seam, twin, adj, loc_of, boundary, pos);
+    let leftover = dual_cotree(lt, tri0, seam, twin, loop_of, loc_of, pos, &in_t, b, genus);
+    if leftover.is_empty() {
+        return false;
+    }
+    let mut any = false;
+    for ei in 0..leftover.len() {
+        let h = (*leftover.at(ei)) as usize;
+        if cut_edge(seam, twin, tri0, h) {
+            any = true;
+        }
+        let c = *lt.at(h / 3);
+        let ends = [c[h % 3], c[(h % 3 + 1) % 3]];
+        let mut si = 0;
+        while si < 2 {
+            let p = path_from(lt, &prev, root0, ends[si]);
+            match p {
+                Some(pp) => {
+                    for x in &pp {
+                        if cut_edge(seam, twin, tri0, *x as usize) {
+                            any = true;
+                        }
+                    }
+                    si = si.plus(1);
+                }
+                None => return false,
+            }
+        }
+    }
+    discard(leftover);
+    discard(prev);
+    if !any {
+        return false;
+    }
+    // If the genus did not fall, cut the whole tree too: that leaves a sphere.
+    let b2 = match border(tri0, seam, twin, loop_of) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    let chi2 = euler(lt, tri0, seam, twin, loc_of);
+    match genus_of(chi2, b2) {
+        Some(g2) => {
+            if g2 == 0 {
+                return true;
+            }
+        }
+        None => {}
+    }
+    for h in 0..nf.times(3) {
+        if *in_t.at(h) {
+            cut_edge(seam, twin, tri0, h);
+        }
+    }
+    true
+}
+
+/// The other end of the edge of local half-edge `h`, from `x`.
+#[inline(never)]
+fn other_vert(lt: &Vec<[u32; 3]>, h: u32, x: u32) -> u32 {
+    let c = *lt.at(h as usize / 3);
+    let (a, b) = (c[h as usize % 3], c[(h as usize % 3 + 1) % 3]);
+    if a == x {
+        b
+    } else {
+        a
+    }
+}
+
+/// Cuts one arc between two border rings, through the piece's inside.
+#[inline(never)]
+fn cut_between(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &mut Vec<bool>, twin: &Vec<u32>, adj: &Vec<Vec<u32>>, boundary: &Vec<bool>, src: &Vec<u32>, dst: &Vec<u32>) -> bool {
+    let nloc = boundary.len();
+    let mut multi: Vec<bool> = filled(nloc, false);
+    for v in src {
+        (*multi.at_mut(*v as usize)) = true;
+    }
+    let mut open = boundary.clone();
+    for v in dst {
+        (*open.at_mut(*v as usize)) = false;
+    }
+    let (mut dist, mut prev) = bfs(lt, tri0, seam, adj, NONE, &open, NONE, &multi);
+    discard(open);
+    let mut w = NONE;
+    let mut wd = NONE;
+    for v in dst {
+        let d = (*dist.at(*v as usize));
+        if d != NONE && (wd == NONE || d < wd || (d == wd && *v < w)) {
+            wd = d;
+            w = *v;
+        }
+    }
+    if w == NONE {
+        // No vertex between the borders: cross anyway, over the whole piece.
+        let empty: Vec<bool> = Vec::new();
+        let (d2, p2) = bfs(lt, tri0, seam, adj, NONE, &empty, NONE, &multi);
+        discard(dist);
+        discard(prev);
+        dist = d2;
+        prev = p2;
+        for v in dst {
+            let d = (*dist.at(*v as usize));
+            if d != NONE && (wd == NONE || d < wd || (d == wd && *v < w)) {
+                wd = d;
+                w = *v;
+            }
+        }
+    }
+    discard(multi);
+    if w == NONE {
+        return false;
+    }
+    // u is the source of w's branch: walk the prev chain back to a root.
+    let mut u = w;
+    let mut steps = 0;
+    while (*dist.at(u as usize)) != 0 && steps <= nloc {
+        let h = (*prev.at(u as usize));
+        if h == NONE {
+            return false;
+        }
+        u = other_vert(lt, h, u);
+        steps = steps.plus(1);
+    }
+    if (*dist.at(u as usize)) != 0 {
+        return false;
+    }
+    let p = path_from(lt, &prev, u, w);
+    match p {
+        Some(pp) => {
+            for h in &pp {
+                cut_edge(seam, twin, tri0, *h as usize);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Joins every border loop of the piece with a tree of arcs, so that it has
+/// one border. Whether anything was cut.
+#[inline(never)]
+fn crosscut_mst(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &mut Vec<bool>, twin: &Vec<u32>, loop_of: &Vec<u32>, fan: &Vec<u32>, loc_of: &Vec<u32>, pos: &Vec<V3>, adj: &Vec<Vec<u32>>, boundary: &Vec<bool>, b: usize) -> bool {
+    let nloc = pos.len();
+    let mut rings: Vec<Vec<u32>> = Vec::new();
+    for l in 0..b {
+        rings.put(ring_verts(tri0, seam, twin, loop_of, l.u32_in(), fan, loc_of));
+    }
+    let mut ea: Vec<u32> = Vec::new();
+    let mut eb: Vec<u32> = Vec::new();
+    let mut ek: Vec<u64> = Vec::new();
+    for i in 0..b {
+        if !(*rings.at(i)).is_empty() {
+            let mut open = boundary.clone();
+            for r in 0..b {
+                let rr = rings.at(r);
+                for v in rr {
+                    (*open.at_mut(*v as usize)) = false;
+                }
+            }
+            let mut multi: Vec<bool> = filled(nloc, false);
+            let ri = rings.at(i);
+            for v in ri {
+                (*multi.at_mut(*v as usize)) = true;
+            }
+            let (dist, _) = bfs(lt, tri0, seam, adj, NONE, &open, NONE, &multi);
+            discard(open);
+            discard(multi);
+            for j in i.plus(1)..b {
+                let mut d = NONE;
+                let rj = rings.at(j);
+                for v in rj {
+                    let dv = (*dist.at(*v as usize));
+                    if dv != NONE && (d == NONE || dv < d) {
+                        d = dv;
+                    }
+                }
+                if d != NONE {
+                    ea.put(i.u32_in());
+                    eb.put(j.u32_in());
+                    ek.put(d as u64);
+                }
+            }
+            discard(dist);
+        }
+    }
+    let ord = sort_order(&ek);
+    let mut lp: Vec<usize> = iota(b);
+    let mut any = false;
+    for kk in 0..ord.len() {
+        let idx = (*ord.at(kk));
+        let i = (*ea.at(idx)) as usize;
+        let j = (*eb.at(idx)) as usize;
+        let ri = root(&mut lp, i);
+        let rj = root(&mut lp, j);
+        if ri != rj {
+            join(&mut lp, ri, rj);
+            if cut_between(lt, tri0, seam, twin, adj, boundary, rings.at(i), rings.at(j)) {
+                any = true;
+            }
+        }
+    }
+    discard(rings);
+    discard(ea);
+    discard(eb);
+    discard(ek);
+    discard(ord);
+    discard(lp);
+    any
+}
+
 #[inline(never)]
 fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Vec<bool>, twin: &Vec<u32>, loop_of: &mut Vec<u32>, loc_of: &mut Vec<u32>, corner_uv: &mut Vec<V3>, bbox: &mut [Real; 5]) -> Result<u8, String> {
     let nf = piece.len();
@@ -685,8 +1070,27 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
         discard(uvs);
         return Ok(2);
     }
+    let genus = match genus_of(chi, nloops) {
+        Some(g) => g,
+        None => return Ok(2),
+    };
+    // Which vertices are on the border: a cut may end there, not pass through.
+    let mut boundary: Vec<bool> = filled(nloc, false);
+    for h in 0..nf.times(3) {
+        if *seam.at((*tri0.at(h / 3)) as usize * 3 + h % 3) {
+            (*boundary.at_mut((*lt.at(h / 3))[h % 3] as usize)) = true;
+            (*boundary.at_mut((*lt.at(h / 3))[(h % 3 + 1) % 3] as usize)) = true;
+        }
+    }
+    if genus > 0 {
+        // Handles: cut a basis of loops, which leaves a sphere with holes.
+        if cut_genus(&lt, &tri0, seam, twin, loop_of, loc_of, &pos, &adj, &boundary, nloops, genus) {
+            return Ok(1);
+        }
+        return Ok(2);
+    }
     if nloops == 0 {
-        // Closed: slit it along a path to the farthest vertex.
+        // Closed with no handle: a sphere. Slit it to the farthest vertex.
         let a = (*lt.at(0))[0];
         let none: Vec<bool> = Vec::new();
         let (dist, prev) = bfs(&lt, &tri0, seam, &adj, a, &none, NONE, &none);
@@ -705,104 +1109,12 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
         }
         return Ok(1);
     }
-    // Which vertices are on the border: a cut may end there, not pass through.
-    let mut boundary: Vec<bool> = filled(nloc, false);
-    for h in 0..nf.times(3) {
-        if *seam.at((*tri0.at(h / 3)) as usize * 3 + h % 3) {
-            (*boundary.at_mut((*lt.at(h / 3))[h % 3] as usize)) = true;
-            (*boundary.at_mut((*lt.at(h / 3))[(h % 3 + 1) % 3] as usize)) = true;
-        }
-    }
     if nloops > 1 {
-        // More than one border: join two of them with one arc.
-        let l0 = ring_verts(&tri0, seam, twin, loop_of, 0, &fan, loc_of);
-        let l1 = ring_verts(&tri0, seam, twin, loop_of, 1, &fan, loc_of);
-        if !l0.is_empty() && !l1.is_empty() {
-            let mut w = (*l1.at(0));
-            let mut wd = rl(1e300);
-            for cand in &l1 {
-                let dd = (*pos.at(*cand as usize)).sub(*pos.at((*l0.at(0)) as usize)).len();
-                if *cand != (*l0.at(0)) && dd < wd {
-                    wd = dd;
-                    w = *cand;
-                }
-            }
-            let (_, pv) = bfs(&lt, &tri0, seam, &adj, (*l0.at(0)), &boundary, w, &boundary);
-            let p = path_from(&lt, &pv, (*l0.at(0)), w);
-            if let Some(p) = p {
-                for h in &p {
-                    mark(seam, twin, &tri0, *h, true);
-                }
-                return Ok(1);
-            }
-            // A thin piece can have no vertex between the borders: cross anyway.
-            let empty: Vec<bool> = Vec::new();
-            let (_, pv) = bfs(&lt, &tri0, seam, &adj, (*l0.at(0)), &empty, w, &empty);
-            let p = path_from(&lt, &pv, (*l0.at(0)), w);
-            if let Some(p) = p {
-                for h in &p {
-                    mark(seam, twin, &tri0, *h, true);
-                }
-                return Ok(1);
-            }
+        // More than one border: join them with a tree of arcs.
+        if crosscut_mst(&lt, &tri0, seam, twin, loop_of, &fan, loc_of, &pos, &adj, &boundary, nloops) {
+            return Ok(1);
         }
         return Ok(2);
-    }
-    // One border and a handle left: cut from the border through the deepest
-    // point and back, which crosses the handle rather than hugging the border.
-    let (dist, prev) = bfs(&lt, &tri0, seam, &adj, NONE, &boundary, NONE, &boundary);
-    let mut b = NONE;
-    let mut far = 0u32;
-    for v in 0..nloc {
-        if (*dist.at(v)) != NONE && (*dist.at(v)) > far {
-            far = (*dist.at(v));
-            b = v.u32_in();
-        }
-    }
-    if b == NONE {
-        return Ok(2);
-    }
-    let mut a = b;
-    let mut steps = 0;
-    while (*prev.at(a as usize)) != NONE && steps <= nloc {
-        steps = steps.plus(1);
-        let h = (*prev.at(a as usize)) as usize;
-        let (x, y) = ((*lt.at(h / 3))[h % 3], (*lt.at(h / 3))[(h % 3 + 1) % 3]);
-        a = if y == a { x } else { y };
-    }
-    let (_, pv) = bfs(&lt, &tri0, seam, &adj, a, &boundary, b, &boundary);
-    let p1 = path_from(&lt, &pv, a, b);
-    if let Some(p1) = p1 {
-        let mut blocked: Vec<bool> = filled(nloc, false);
-        for h in &p1 {
-            let h = *h as usize;
-            let (x, y) = ((*lt.at(h / 3))[h % 3], (*lt.at(h / 3))[(h % 3 + 1) % 3]);
-            if x != a {
-                (*blocked.at_mut(x as usize)) = true;
-            }
-            if y != b {
-                (*blocked.at_mut(y as usize)) = true;
-            }
-        }
-        (*blocked.at_mut(a as usize)) = true;
-        let (dist2, pv2) = bfs(&lt, &tri0, seam, &adj, b, &blocked, NONE, &blocked);        let mut a2 = NONE;
-        let mut best = NONE;
-        for v in 0..nloc {
-            if (*boundary.at(v)) && (v.u32_in()) != a && !(*blocked.at(v)) && (*dist2.at(v)) != NONE && (*dist2.at(v)) < best {
-                best = (*dist2.at(v));
-                a2 = v.u32_in();
-            }
-        }
-        let p2 = if a2 == NONE { None } else { path_from(&lt, &pv2, b, a2) };
-        for h in &p1 {
-            mark(seam, twin, &tri0, *h, true);
-        }
-        if let Some(p2) = p2 {
-            for h in &p2 {
-                mark(seam, twin, &tri0, *h, true);
-            }
-        }
-        return Ok(1);
     }
     Ok(2)
 }
