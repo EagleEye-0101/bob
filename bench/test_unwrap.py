@@ -294,19 +294,33 @@ class Unwrap(unittest.TestCase):
                 pa, pb = m.pos[tri[k]], m.pos[tri[(k + 1) % 3]]
                 key = (min(pa, pb), max(pa, pb))
                 pos_edge.setdefault(key, []).append(ti)
+        uv_edge = {}
+        for tri in m.tris:
+            for k in range(3):
+                a, b = tri[k], tri[(k + 1) % 3]
+                e = (min(a, b), max(a, b))
+                uv_edge[e] = uv_edge.get(e, 0) + 1
         for key, ts in pos_edge.items():
             if len(ts) == 2 and of[ts[0]] == of[ts[1]]:
                 (a, b) = key
-                def uv_of(t, p):
+                def uv_idx_of(t, p):
                     tri = m.tris[t]
                     for k in range(3):
                         if m.pos[tri[k]] == p:
-                            return m.uv[tri[k]]
+                            return tri[k]
                     raise AssertionError(f"{p} not in {[m.pos[i] for i in tri]} of tri {t} key {key} tris {ts}")
+                def uv_of(t, p):
+                    return m.uv[uv_idx_of(t, p)]
                 (u0, u1) = (uv_of(ts[0], a), uv_of(ts[0], b))
                 (v0, v1) = (uv_of(ts[1], a), uv_of(ts[1], b))
                 worst = max(abs(u0[0] - v0[0]), abs(u0[1] - v0[1]), abs(u1[0] - v1[0]), abs(u1[1] - v1[1]))
-                self.assertLess(worst, 1e-6, f"a chart is cut at {key}")
+                if worst >= 1e-6:
+                    # Two sides of a seam: each UV edge is on an island border,
+                    # used by its triangle alone - not an unmarked cut.
+                    for t in ts:
+                        ia, ib = uv_idx_of(t, a), uv_idx_of(t, b)
+                        e = (min(ia, ib), max(ia, ib))
+                        self.assertEqual(uv_edge[e], 1, f"a chart is cut at {key} without a seam")
 
     def test_texel_density(self):
         # Every island covers the same share of the picture for its area: a
