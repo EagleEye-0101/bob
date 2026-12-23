@@ -135,7 +135,7 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
     let mut steps = 0;
     while !todo.is_empty() {
         steps = steps.plus(1);
-        if steps > 5000 {
+        if steps > nt.times(16).plus(64) {
             return Err(st("unwrap: the part is too tangled to lay flat"));
         }
         let piece = match todo.pop() {
@@ -784,8 +784,8 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
                 (*blocked.at_mut(y as usize)) = true;
             }
         }
-        let (dist2, pv2) = bfs(&lt, &tri0, seam, &adj, b, &blocked, NONE, &blocked);
-        let mut a2 = NONE;
+        (*blocked.at_mut(a as usize)) = true;
+        let (dist2, pv2) = bfs(&lt, &tri0, seam, &adj, b, &blocked, NONE, &blocked);        let mut a2 = NONE;
         let mut best = NONE;
         for v in 0..nloc {
             if (*boundary.at(v)) && (v.u32_in()) != a && !(*blocked.at(v)) && (*dist2.at(v)) != NONE && (*dist2.at(v)) < best {
@@ -920,8 +920,8 @@ fn split_in_half(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut 
     }
     let mut cut = false;
     let mut a_i = 0;
-    let fracs = [2usize, 3, 4, 6];
-    while a_i < 4 && !cut {
+    let fracs = [3usize, 4, 6];
+    while a_i < 3 && !cut {
         let i = n / fracs[a_i];
         let j = n.times(fracs[a_i].minus(1)) / fracs[a_i];
         let u = (*ring.at(i));
@@ -1017,6 +1017,11 @@ fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>, i0: usize, i1: usize
         } else {
             go = false;
         }
+    }
+    // A solve that gave up is no map: the caller tries another pin pair.
+    // The residual is squared, so 1e-10 is a residual 1e-5 of the start's.
+    if rs > bb * rl(1e-10) {
+        return Err(st("unwrap: the solve did not settle"));
     }
     // Back to u, v of every vertex, with the pins.
     let mut full: Vec<Real> = pin.clone();
