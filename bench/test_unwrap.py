@@ -5,6 +5,7 @@ split at seams, and do not depend on where the part is.
 Run with BOB=/path/to/bob python3 bench/test_unwrap.py.
 """
 import json
+import math
 import os
 import struct
 import subprocess
@@ -57,6 +58,35 @@ def tri_area(p, q, r):
     v = [r[i] - p[i] for i in range(3)]
     cr = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
     return 0.5 * (cr[0] ** 2 + cr[1] ** 2 + cr[2] ** 2) ** 0.5
+
+
+def tri_stretch(p, q, r, t):
+    """The largest-to-smallest scale of the 3D->UV map on one triangle."""
+    e1 = [q[i] - p[i] for i in range(3)]
+    l1 = math.sqrt(sum(c * c for c in e1))
+    if l1 == 0:
+        return 1.0
+    e1 = [c / l1 for c in e1]
+    d = [r[i] - p[i] for i in range(3)]
+    proj = sum(d[i] * e1[i] for i in range(3))
+    e2 = [d[i] - proj * e1[i] for i in range(3)]
+    l2 = math.sqrt(sum(c * c for c in e2))
+    if l2 == 0:
+        return 1.0
+    # In the triangle's plane: (0,0), (l1,0), (proj,l2). The UV map's Jacobian is
+    # U * Q^-1, so its singular values are those of that 2x2 matrix.
+    u1 = (t[1][0] - t[0][0], t[1][1] - t[0][1])
+    u2 = (t[2][0] - t[0][0], t[2][1] - t[0][1])
+    m00, m10 = u1[0] / l1, u1[1] / l1
+    m01, m11 = (u2[0] - m00 * proj) / l2, (u2[1] - m10 * proj) / l2
+    a = m00 * m00 + m10 * m10
+    b = m00 * m01 + m10 * m11
+    c = m01 * m01 + m11 * m11
+    tr, dt = a + c, a * c - b * b
+    disc = max(0.0, tr * tr / 4 - dt)
+    hi = math.sqrt(tr / 2 + math.sqrt(disc))
+    lo = math.sqrt(max(1e-18, tr / 2 - math.sqrt(disc)))
+    return hi / lo
 
 
 class Union:
@@ -290,6 +320,26 @@ class Unwrap(unittest.TestCase):
             dens.append(a2 / a3)
         self.assertGreater(min(dens), 0)
         self.assertLess(max(dens) / min(dens), 1.01, f"texel density varies: {min(dens)} .. {max(dens)}")
+
+    def test_stretch_bounded(self):
+        # No triangle is badly sheared: 95% of the area under 1.5x, all of it
+        # under 2x, the gates texture tools use.
+        for expr in ("torus(0.5, 0.2) | unwrap()", "sphere(1) | unwrap()", "cyl(0.5, 1) | unwrap()"):
+            m = self.mesh(expr)
+            vals = []
+            for t in range(len(m.tris)):
+                p, q, r = m.pos_tri(t)
+                vals.append((tri_stretch(p, q, r, m.uv_tri(t)), tri_area(p, q, r)))
+            vals.sort()
+            tot = sum(a for _, a in vals)
+            acc, p95 = 0.0, vals[-1][0]
+            for s, a in vals:
+                acc += a
+                if acc >= 0.95 * tot:
+                    p95 = s
+                    break
+            self.assertLessEqual(p95, 1.5, f"{expr}: p95 stretch {p95}")
+            self.assertLessEqual(vals[-1][0], 2.0, f"{expr}: max stretch {vals[-1][0]}")
 
     def test_margin_separates(self):
         m = self.mesh("box(1, 1, 1) | unwrap(margin=0.05)")
