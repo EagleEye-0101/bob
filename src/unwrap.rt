@@ -956,6 +956,8 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
         }
         let mut uvs: Vec<V3> = Vec::new();
         let mut best = rl(1e300);
+        let mut uvs_low: Vec<V3> = Vec::new();
+        let mut low_cv = rl(1e300);
         let mut got = false;
         let mut ki = 0;
         while ki < tries.len() {
@@ -963,22 +965,36 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
             let lr = lscm(&lt, &pos, &ring, t[0], t[1]);
             if let Ok((cand, flips)) = lr {
                 if flips == 0 && ring_simple(&cand, &ring) {
-                    // Keep the least sheared map, and stop at a good one.
                     let s = piece_stretch(&lt, &pos, &cand);
+                    // Among the maps with little shear, keep the evenest density.
+                    if s <= rl(2.0) {
+                        let cv = density_cv(&lt, &pos, &cand);
+                        if cv < low_cv {
+                            low_cv = cv;
+                            discard(uvs_low);
+                            uvs_low = cand.clone();
+                        }
+                    }
+                    // Also keep the least sheared map, for a fallback.
                     if s < best {
                         best = s;
                         discard(uvs);
                         uvs = cand;
                         got = true;
-                        if s <= rl(1.2) {
-                            ki = tries.len();
-                        }
                     } else {
                         discard(cand);
                     }
                 }
             }
             ki += 1;
+        }
+        if uvs_low.len() > 0 {
+            discard(uvs);
+            uvs = uvs_low;
+            best = piece_stretch(&lt, &pos, &uvs);
+            got = true;
+        } else {
+            discard(uvs_low);
         }
         if !got || best > rl(8.0) {
             // No pin pair works, or none well: the circle map, which cannot fold.
@@ -1525,6 +1541,34 @@ fn piece_box(tri0: &Vec<u32>, corner_uv: &Vec<V3>, nf: usize) -> [Real; 5] {
         }
     }
     mm
+}
+
+/// The spread of the per-triangle texel density: its standard deviation over
+/// its area-weighted mean. 0 is perfectly even.
+#[inline(never)]
+fn density_cv(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, uvs: &Vec<V3>) -> Real {
+    let mut s1 = rl(0.0);
+    let mut s2 = rl(0.0);
+    let mut w = rl(0.0);
+    for t in 0..lt.len() {
+        let c = *lt.at(t);
+        let (p0, p1, p2) = ((*pos.at(c[0] as usize)), (*pos.at(c[1] as usize)), (*pos.at(c[2] as usize)));
+        let a3 = p1.sub(p0).cross(p2.sub(p0)).len() * rl(0.5);
+        let (q0, q1, q2) = ((*uvs.at(c[0] as usize)), (*uvs.at(c[1] as usize)), (*uvs.at(c[2] as usize)));
+        let auv = (((q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y)) * rl(0.5)).abs();
+        if a3 > rl(0.0) && auv > rl(0.0) {
+            let d = (auv / a3).sqrt();
+            s1 += d * a3;
+            s2 += d * d * a3;
+            w += a3;
+        }
+    }
+    if !(w > rl(0.0)) {
+        return rl(0.0);
+    }
+    let mean = s1 / w;
+    let var = fmax(s2 / w - mean * mean, rl(0.0));
+    var.sqrt() / mean
 }
 
 /// The worst shear on the piece: the largest ratio of the biggest to the
