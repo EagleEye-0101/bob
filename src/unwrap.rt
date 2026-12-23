@@ -538,7 +538,7 @@ fn cut_edge(seam: &mut Vec<bool>, twin: &Vec<u32>, tri0: &Vec<u32>, h: usize) ->
 /// The shortest path tree of the piece from a border vertex: the root, the
 /// half-edge each vertex was reached by, and the tree's half-edges, both ways.
 #[inline(never)]
-fn primal_tree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, adj: &Vec<Vec<u32>>, loc_of: &Vec<u32>, boundary: &Vec<bool>, pos: &Vec<V3>) -> (u32, Vec<u32>, Vec<bool>) {
+fn primal_tree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, adj: &Vec<Vec<u32>>, loc_of: &Vec<u32>, boundary: &Vec<bool>, pos: &Vec<V3>) -> (u32, Vec<u32>, Vec<bool>, Vec<Real>) {
     let nf = lt.len();
     let mut root0 = 0u32;
     let mut seen = false;
@@ -550,7 +550,6 @@ fn primal_tree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec
     }
     let none: Vec<bool> = Vec::new();
     let (dist, prev) = dijkstra(lt, tri0, seam, adj, pos, root0, &none);
-    discard(dist);
     let mut in_t: Vec<bool> = filled(nf.times(3), false);
     for v in 0..prev.len() {
         let h = (*prev.at(v));
@@ -564,14 +563,14 @@ fn primal_tree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec
             }
         }
     }
-    (root0, prev, in_t)
+    (root0, prev, in_t, dist)
 }
 
 /// A maximum spanning tree of the piece's dual - one cap per border loop -
 /// over the edges the primal tree does not cross, and the leftover edges: the
 /// basis of its handle loops when the counts come out right (2 per handle).
 #[inline(never)]
-fn dual_cotree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, loop_of: &Vec<u32>, loc_of: &Vec<u32>, pos: &Vec<V3>, in_t: &Vec<bool>, b: usize, genus: usize) -> Vec<u32> {
+fn dual_cotree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, loop_of: &Vec<u32>, loc_of: &Vec<u32>, pos: &Vec<V3>, in_t: &Vec<bool>, dist: &Vec<Real>, b: usize, genus: usize) -> Vec<u32> {
     let nf = lt.len();
     let mut da: Vec<u32> = Vec::new();
     let mut db: Vec<u32> = Vec::new();
@@ -583,6 +582,8 @@ fn dual_cotree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec
             let c = *lt.at(h / 3);
             let (a, bb) = (c[h % 3], c[(h % 3 + 1) % 3]);
             let w = (*pos.at(a as usize)).sub((*pos.at(bb as usize))).len();
+            // The loop the edge would close: both tree paths and the edge.
+            let sig = (*dist.at(a as usize)) + w + (*dist.at(bb as usize));
             if !(*seam.at(ge)) && (*twin.at(ge)) != NONE {
                 let tw = (*twin.at(ge)) as usize;
                 let h2 = (*loc_of.at(tw / 3)) as usize * 3 + tw % 3;
@@ -590,13 +591,13 @@ fn dual_cotree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec
                     da.put((h / 3).u32_in());
                     db.put((tw / 3).u32_in());
                     dh.put(h.u32_in());
-                    dk.put(fkey(rl(0.0) - w));
+                    dk.put(fkey(rl(0.0) - sig));
                 }
             } else if *seam.at(ge) {
                 da.put((h / 3).u32_in());
                 db.put((nf.plus((*loop_of.at(ge)) as usize)).u32_in());
                 dh.put(h.u32_in());
-                dk.put(fkey(rl(0.0) - w));
+                dk.put(fkey(rl(0.0) - sig));
             }
         }
     }
@@ -636,8 +637,9 @@ fn dual_cotree(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec
 #[inline(never)]
 fn cut_genus(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &mut Vec<bool>, twin: &Vec<u32>, loop_of: &mut Vec<u32>, loc_of: &Vec<u32>, pos: &Vec<V3>, adj: &Vec<Vec<u32>>, boundary: &Vec<bool>, b: usize, genus: usize) -> bool {
     let nf = lt.len();
-    let (root0, prev, in_t) = primal_tree(lt, tri0, seam, twin, adj, loc_of, boundary, pos);
-    let leftover = dual_cotree(lt, tri0, seam, twin, loop_of, loc_of, pos, &in_t, b, genus);
+    let (root0, prev, in_t, dist) = primal_tree(lt, tri0, seam, twin, adj, loc_of, boundary, pos);
+    let leftover = dual_cotree(lt, tri0, seam, twin, loop_of, loc_of, pos, &in_t, &dist, b, genus);
+    discard(dist);
     if leftover.is_empty() {
         return false;
     }
