@@ -1894,41 +1894,52 @@ fn pack_all(boxes: &Vec<[Real; 5]>, pad: Real, base: Real) -> (Vec<V3>, Real) {
     let n = boxes.len();
     let mut kh: Vec<u64> = room(n);
     let mut km: Vec<u64> = room(n);
+    let mut ka: Vec<u64> = room(n);
     for b in boxes {
         kh.put(fkey(b[3]));
         km.put(fkey(fmax(b[2], b[3])));
+        ka.put(fkey(b[2] * b[3]));
     }
     let ordh = sort_order(&kh);
     let ordm = sort_order(&km);
+    let orda = sort_order(&ka);
     discard(kh);
     discard(km);
+    discard(ka);
     let mut best: Vec<V3> = filled(n, V3::zero());
     let mut best_e = rl(1e300);
     let mut width = base * rl(0.5);
     let mut k = 0;
     while k < 13 {
         let mut which = 0;
-        while which < 2 {
-            let ord = if which == 0 { &ordh } else { &ordm };
+        while which < 3 {
+            let ord = if which == 0 {
+                &ordh
+            } else if which == 1 {
+                &ordm
+            } else {
+                &orda
+            };
             let mut sky: Vec<[Real; 3]> = Vec::new();
             sky.put([rl(0.0), rl(0.0), width]);
             let mut off: Vec<V3> = filled(n, V3::zero());
-            let mut ext = rl(0.0);
+            let mut ex = rl(0.0);
+            let mut ey = rl(0.0);
             let mut ok = true;
             let mut i = ord.len();
             while i > 0 {
                 i -= 1;
                 let s = (*ord.at(i));
                 let b = (*boxes.at(s));
-                let f0 = sky_fit_one(&sky, b[2] + pad);
-                let f1 = sky_fit_one(&sky, b[3] + pad);
+                let f0 = sky_fit_one(&sky, b[2] + pad, b[3] + pad, ex, ey);
+                let f1 = sky_fit_one(&sky, b[3] + pad, b[2] + pad, ex, ey);
                 let mut x = f0[0];
                 let mut y = f0[1];
                 let mut pw = b[2] + pad;
                 let mut ph = b[3] + pad;
                 let mut rot = rl(0.0);
-                // The turned box wins if its top is lower, or as low and left.
-                if f1[1] + b[2] < y + b[3] || (f1[1] + b[2] == y + b[3] && f1[0] < x) {
+                // The turned box wins if its square is smaller, or as small and lower.
+                if f1[2] < f0[2] || (f1[2] == f0[2] && (f1[1] < f0[1] || (f1[1] == f0[1] && f1[0] < f0[0]))) {
                     x = f1[0];
                     y = f1[1];
                     pw = b[3] + pad;
@@ -1941,12 +1952,13 @@ fn pack_all(boxes: &Vec<[Real; 5]>, pad: Real, base: Real) -> (Vec<V3>, Real) {
                 } else {
                     sky_put(&mut sky, x, y + ph, pw);
                     (*off.at_mut(s)) = v3(x, y, rot);
-                    ext = fmax(ext, fmax(x + pw, y + ph));
+                    ex = fmax(ex, x + pw);
+                    ey = fmax(ey, y + ph);
                 }
             }
             discard(sky);
             if ok {
-                let e = ext - pad;
+                let e = fmax(ex, ey) - pad;
                 if e < best_e {
                     best_e = e;
                     best = off;
@@ -1964,27 +1976,40 @@ fn pack_all(boxes: &Vec<[Real; 5]>, pad: Real, base: Real) -> (Vec<V3>, Real) {
     (best, best_e)
 }
 
-/// The lowest and then leftmost spot on the skyline for a box `w` wide:
-/// its x and its floor, or 1e300 when no run of segments is wide enough.
+/// The spot on the skyline for a `w` by `h` box that keeps the used square
+/// smallest: its x, its floor, and the square side. Candidates are segment
+/// starts and segment starts less the width, so a box may lean on a step's
+/// right side too. x is 1e300 when no run of segments is wide enough.
 #[inline(never)]
-fn sky_fit_one(sky: &Vec<[Real; 3]>, w: Real) -> [Real; 2] {
-    let mut best = [rl(1e300), rl(1e300)];
+fn sky_fit_one(sky: &Vec<[Real; 3]>, w: Real, h: Real, ex: Real, ey: Real) -> [Real; 3] {
+    let mut best = [rl(1e300), rl(1e300), rl(1e300)];
     for i in 0..sky.len() {
-        let mut wsum = rl(0.0);
-        let mut ymax = rl(0.0);
-        let mut j = i;
-        while j < sky.len() && wsum < w {
-            let s = *sky.at(j);
-            wsum += s[2];
-            ymax = fmax(ymax, s[1]);
-            j += 1;
-        }
-        if wsum >= w {
-            let x = (*sky.at(i))[0];
-            if ymax < best[1] || (ymax == best[1] && x < best[0]) {
-                best[0] = x;
-                best[1] = ymax;
+        let mut try_x = 0;
+        while try_x < 2 {
+            let x = if try_x == 0 { (*sky.at(i))[0] } else { (*sky.at(i))[0] - w };
+            if x >= rl(0.0) {
+                // The floor: the highest segment the box would span.
+                let mut ymax = rl(0.0);
+                let mut covered = rl(0.0);
+                for j in 0..sky.len() {
+                    let s = *sky.at(j);
+                    let lo = fmax(s[0], x);
+                    let hi = fmin(s[0] + s[2], x + w);
+                    if hi > lo {
+                        ymax = fmax(ymax, s[1]);
+                        covered += hi - lo;
+                    }
+                }
+                if covered >= w - rl(1e-9) {
+                    let side = fmax(fmax(ex, x + w), fmax(ey, ymax + h));
+                    if side < best[2] || (side == best[2] && (ymax < best[1] || (ymax == best[1] && x < best[0]))) {
+                        best[0] = x;
+                        best[1] = ymax;
+                        best[2] = side;
+                    }
+                }
             }
+            try_x = try_x.plus(1);
         }
     }
     best
