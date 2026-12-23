@@ -375,6 +375,23 @@ class Unwrap(unittest.TestCase):
         m = self.mesh("torus(0.5, 0.2) | unwrap()")
         self.assertAlmostEqual(max(max(u for u, v in m.uv), max(v for u, v in m.uv)), 1, delta=1e-5)
 
+    def test_margin_magnitude(self):
+        # The gap between islands is the margin asked for, not just some gap.
+        gaps = {}
+        for mg in (0.01, 0.05):
+            m = self.mesh(f"torus(0.5, 0.2) | unwrap(margin={mg})")
+            charts, _ = m.charts()
+            boxes = []
+            for group in charts:
+                us = [m.uv[i][0] for ti in group for i in m.tris[ti]]
+                vs = [m.uv[i][1] for ti in group for i in m.tris[ti]]
+                boxes.append((min(us), min(vs), max(us), max(vs)))
+            gap = min(max(b[0] - a[2], a[0] - b[2], b[1] - a[3], a[1] - b[3])
+                      for i, a in enumerate(boxes) for b in boxes[i + 1:])
+            gaps[mg] = gap
+            self.assertGreaterEqual(gap, 0.9 * mg, f"margin {mg} delivered {gap}")
+        self.assertAlmostEqual(gaps[0.05] / gaps[0.01], 5, delta=1.0)
+
     def test_bad_angle(self):
         pipe = self.dir / "t.pipe"
         pipe.write_text("p = sphere(1) | unwrap(angle=-45)\n")
