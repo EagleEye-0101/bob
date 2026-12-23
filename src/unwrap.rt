@@ -212,7 +212,15 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
                 let p = (*corner_uv.at(t.times(3).plus(k)));
                 let b = (*boxes.at(s as usize));
                 let o = (*off.at(s as usize));
-                out.put(v3(((p.x - b[0]) * b[4] + o.x) * scale, ((p.y - b[1]) * b[4] + o.y) * scale, rl(1.0)));
+                let mut qx = (p.x - b[0]) * b[4];
+                let mut qy = (p.y - b[1]) * b[4];
+                if o.z > rl(0.5) {
+                    // The box went in turned: turn its points the same way.
+                    let t0 = qx;
+                    qx = qy;
+                    qy = b[2] - t0;
+                }
+                out.put(v3((qx + o.x) * scale, (qy + o.y) * scale, rl(1.0)));
             }
             k += 1;
         }
@@ -610,25 +618,63 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
         }
         // A map that stretches the surface too much is cut further, not kept.
         if got && best <= rl(8.0) {
-            // The box of the piece, and its UVs out.
-            let mut mm = [rl(1e300), rl(1e300), rl(-1e300), rl(-1e300), rl(0.0)];
+            // The piece's UVs out, corner by corner.
             for f in 0..nf {
                 let t = (*tri0.at(f)) as usize;
                 let (i0, i1, i2) = ((*lt.at(f))[0] as usize, (*lt.at(f))[1] as usize, (*lt.at(f))[2] as usize);
-                let (q0, q1, q2) = ((*uvs.at(i0)), (*uvs.at(i1)), (*uvs.at(i2)));
-                mm[4] += ((q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y)) * 0.5;
-                let qs = [q0, q1, q2];
+                let qs = [(*uvs.at(i0)), (*uvs.at(i1)), (*uvs.at(i2))];
                 let mut k = 0;
                 while k < 3 {
                     let p = qs[k];
                     (*corner_uv.at_mut(t.times(3).plus(k))) = v3(p.x, p.y, rl(1.0));
-                    mm[0] = fmin(mm[0], p.x);
-                    mm[1] = fmin(mm[1], p.y);
-                    mm[2] = fmax(mm[2], p.x);
-                    mm[3] = fmax(mm[3], p.y);
                     k += 1;
                 }
             }
+            // Turn the piece to its tightest box: the packing pays for the box.
+            let mut best_a = rl(0.0);
+            let mut best_box = box_area_at(corner_uv, &tri0, nf, rl(0.0));
+            let mut ang = rl(0.3926991);
+            let mut ai = 1;
+            while ai < 16 {
+                let area = box_area_at(corner_uv, &tri0, nf, ang);
+                if area < best_box {
+                    best_box = area;
+                    best_a = ang;
+                }
+                ang += rl(0.3926991);
+                ai += 1;
+            }
+            let mut step = rl(0.3926991);
+            let mut rr = 0;
+            while rr < 4 {
+                step = step * rl(0.5);
+                let lo = best_a - step;
+                let hi = best_a + step;
+                let al = box_area_at(corner_uv, &tri0, nf, lo);
+                let ah = box_area_at(corner_uv, &tri0, nf, hi);
+                if al < best_box && al <= ah {
+                    best_box = al;
+                    best_a = lo;
+                } else if ah < best_box {
+                    best_box = ah;
+                    best_a = hi;
+                }
+                rr += 1;
+            }
+            if best_a != rl(0.0) {
+                let ca = best_a.cos();
+                let sa = best_a.sin();
+                for f in 0..nf {
+                    let t = (*tri0.at(f)) as usize;
+                    let mut k = 0;
+                    while k < 3 {
+                        let p = (*corner_uv.at(t.times(3).plus(k)));
+                        (*corner_uv.at_mut(t.times(3).plus(k))) = v3(p.x * ca - p.y * sa, p.x * sa + p.y * ca, rl(1.0));
+                        k += 1;
+                    }
+                }
+            }
+            let mm = piece_box(&tri0, corner_uv, nf);
             bbox[0] = mm[0];
             bbox[1] = mm[1];
             bbox[2] = mm[2] - mm[0];
@@ -1111,6 +1157,55 @@ fn sliver(q0: V3, q1: V3, q2: V3) -> bool {
     !(a2 > e2 * rl(1e-6))
 }
 
+/// The area of the piece's box when its UVs are turned by `ang`.
+#[inline(never)]
+fn box_area_at(corner_uv: &Vec<V3>, tri0: &Vec<u32>, nf: usize, ang: Real) -> Real {
+    let ca = ang.cos();
+    let sa = ang.sin();
+    let mut x0 = rl(1e300);
+    let mut y0 = rl(1e300);
+    let mut x1 = rl(-1e300);
+    let mut y1 = rl(-1e300);
+    for f in 0..nf {
+        let t = (*tri0.at(f)) as usize;
+        let mut k = 0;
+        while k < 3 {
+            let p = (*corner_uv.at(t.times(3).plus(k)));
+            let qx = p.x * ca - p.y * sa;
+            let qy = p.x * sa + p.y * ca;
+            x0 = fmin(x0, qx);
+            y0 = fmin(y0, qy);
+            x1 = fmax(x1, qx);
+            y1 = fmax(y1, qy);
+            k += 1;
+        }
+    }
+    (x1 - x0) * (y1 - y0)
+}
+
+/// The box of the piece's UVs [min x, min y, max x, max y] and its signed
+/// area, corner by corner.
+#[inline(never)]
+fn piece_box(tri0: &Vec<u32>, corner_uv: &Vec<V3>, nf: usize) -> [Real; 5] {
+    let mut mm = [rl(1e300), rl(1e300), rl(-1e300), rl(-1e300), rl(0.0)];
+    for f in 0..nf {
+        let t = (*tri0.at(f)) as usize;
+        let (q0, q1, q2) = ((*corner_uv.at(t.times(3))), (*corner_uv.at(t.times(3).plus(1))), (*corner_uv.at(t.times(3).plus(2))));
+        mm[4] += ((q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y)) * 0.5;
+        let qs = [q0, q1, q2];
+        let mut k = 0;
+        while k < 3 {
+            let p = qs[k];
+            mm[0] = fmin(mm[0], p.x);
+            mm[1] = fmin(mm[1], p.y);
+            mm[2] = fmax(mm[2], p.x);
+            mm[3] = fmax(mm[3], p.y);
+            k += 1;
+        }
+    }
+    mm
+}
+
 /// The worst shear on the piece: the largest ratio of the biggest to the
 /// smallest scale of the map on one triangle. 1 is conformal.
 #[inline(never)]
@@ -1282,7 +1377,7 @@ fn tutte(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>, seam: &Vec<bool>, t
             let tw = (*twin.at(g));
             let mut w = (*ta.at(h));
             if tw != NONE && !*seam.at(g) {
-                let l2 = (*loc_of.at(tw as usize / 3)) as usize * 3 + tw as usize % 3;
+                let l2 = (*loc_of.at(tw as usize / 3)) as usize * 3 + (tw as usize % 3 + 1) % 3;
                 w += (*ta.at(l2));
             }
             w /= fmax((*pos.at(i)).sub(*pos.at(j)).len(), rl(1e-30));
@@ -1386,38 +1481,168 @@ fn harmonic(nbr: &Vec<Vec<u32>>, wts: &Vec<Vec<Real>>, idx: &Vec<u32>, diag: &Ve
     x
 }
 
-/// Places the boxes, tallest first, a row at a time in a square-ish width;
-/// gives where each goes and the scale that fits them all in the unit square.
+/// Places the boxes in a square-ish bin by the skyline heuristic - several
+/// widths, two orders, each box allowed a quarter turn - and gives where each
+/// goes and the scale that fits them all in the unit square.
 #[inline(never)]
 fn pack(boxes: &Vec<[Real; 5]>, margin: Real) -> (Vec<V3>, Real) {
     let n = boxes.len();
-    let mut keys: Vec<u64> = room(n);
+    if n == 0 {
+        return (Vec::new(), rl(1.0));
+    }
     let mut total = rl(0.0);
     for b in boxes {
-        keys.put(fkey(b[3]));
         total += (b[2] + margin) * (b[3] + margin);
     }
-    let width = fmax(total.sqrt(), rl(1e-30));
-    let ord = sort_order(&keys);
-    let mut off: Vec<V3> = filled(n, V3::zero());
-    let (mut x, mut y, mut row) = (rl(0.0), rl(0.0), rl(0.0));
-    let mut wide = rl(0.0);
-    let mut i = ord.len();
-    while i > 0 {
-        i -= 1;
-        let s = (*ord.at(i));
-        let b = (*boxes.at(s));
-        if x > rl(0.0) && x + b[2] > width {
-            x = rl(0.0);
-            y += row + margin;
-            row = rl(0.0);
-        }
-        (*off.at_mut(s)) = v3(x, y, rl(0.0));
-        x += b[2] + margin;
-        row = fmax(row, b[3]);
-        wide = fmax(wide, x);
+    let base = fmax(total.sqrt(), rl(1e-30));
+    // The margin is a gap of the final picture: the first layout says how the
+    // packing units turn into it, the second uses that.
+    let (_, e1) = pack_all(boxes, margin, base);
+    let (off, e2) = pack_all(boxes, margin * e1, base);
+    (off, rl(1.0) / fmax(e2, rl(1e-30)))
+}
+
+/// The best skyline packing over a sweep of widths and two orders.
+#[inline(never)]
+fn pack_all(boxes: &Vec<[Real; 5]>, pad: Real, base: Real) -> (Vec<V3>, Real) {
+    let n = boxes.len();
+    let mut kh: Vec<u64> = room(n);
+    let mut km: Vec<u64> = room(n);
+    for b in boxes {
+        kh.put(fkey(b[3]));
+        km.put(fkey(fmax(b[2], b[3])));
     }
-    discard(keys);
-    let scale = rl(1.0) / fmax(fmax(wide, y + row), rl(1e-30));
-    (off, scale)
+    let ordh = sort_order(&kh);
+    let ordm = sort_order(&km);
+    discard(kh);
+    discard(km);
+    let mut best: Vec<V3> = filled(n, V3::zero());
+    let mut best_e = rl(1e300);
+    let mut width = base * rl(0.5);
+    let mut k = 0;
+    while k < 13 {
+        let mut which = 0;
+        while which < 2 {
+            let ord = if which == 0 { &ordh } else { &ordm };
+            let mut sky: Vec<[Real; 3]> = Vec::new();
+            sky.put([rl(0.0), rl(0.0), width]);
+            let mut off: Vec<V3> = filled(n, V3::zero());
+            let mut ext = rl(0.0);
+            let mut ok = true;
+            let mut i = ord.len();
+            while i > 0 {
+                i -= 1;
+                let s = (*ord.at(i));
+                let b = (*boxes.at(s));
+                let f0 = sky_fit_one(&sky, b[2] + pad);
+                let f1 = sky_fit_one(&sky, b[3] + pad);
+                let mut x = f0[0];
+                let mut y = f0[1];
+                let mut pw = b[2] + pad;
+                let mut ph = b[3] + pad;
+                let mut rot = rl(0.0);
+                // The turned box wins if its top is lower, or as low and left.
+                if f1[1] + b[2] < y + b[3] || (f1[1] + b[2] == y + b[3] && f1[0] < x) {
+                    x = f1[0];
+                    y = f1[1];
+                    pw = b[3] + pad;
+                    ph = b[2] + pad;
+                    rot = rl(1.0);
+                }
+                if y > rl(1e299) {
+                    ok = false;
+                    i = 0;
+                } else {
+                    sky_put(&mut sky, x, y + ph, pw);
+                    (*off.at_mut(s)) = v3(x, y, rot);
+                    ext = fmax(ext, fmax(x + pw, y + ph));
+                }
+            }
+            discard(sky);
+            if ok {
+                let e = ext - pad;
+                if e < best_e {
+                    best_e = e;
+                    best = off;
+                } else {
+                    discard(off);
+                }
+            } else {
+                discard(off);
+            }
+            which += 1;
+        }
+        width = width * rl(1.25);
+        k += 1;
+    }
+    (best, best_e)
+}
+
+/// The lowest and then leftmost spot on the skyline for a box `w` wide:
+/// its x and its floor, or 1e300 when no run of segments is wide enough.
+#[inline(never)]
+fn sky_fit_one(sky: &Vec<[Real; 3]>, w: Real) -> [Real; 2] {
+    let mut best = [rl(1e300), rl(1e300)];
+    for i in 0..sky.len() {
+        let mut wsum = rl(0.0);
+        let mut ymax = rl(0.0);
+        let mut j = i;
+        while j < sky.len() && wsum < w {
+            let s = *sky.at(j);
+            wsum += s[2];
+            ymax = fmax(ymax, s[1]);
+            j += 1;
+        }
+        if wsum >= w {
+            let x = (*sky.at(i))[0];
+            if ymax < best[1] || (ymax == best[1] && x < best[0]) {
+                best[0] = x;
+                best[1] = ymax;
+            }
+        }
+    }
+    best
+}
+
+/// Raises the skyline over [x, x + w) to `top` and merges equal neighbours.
+#[inline(never)]
+fn sky_put(sky: &mut Vec<[Real; 3]>, x: Real, top: Real, w: Real) {
+    let x1 = x + w;
+    let mut out: Vec<[Real; 3]> = Vec::new();
+    let mut done = false;
+    let mut si = 0;
+    while si < sky.len() {
+        let s = (*(sky.at(si)));
+        si = si.plus(1);
+        let (a, b) = (s[0], s[0] + s[2]);
+        if b <= x || a >= x1 {
+            out.put(s);
+        } else {
+            if a < x {
+                out.put([a, s[1], x - a]);
+            }
+            if !done {
+                out.put([x, top, w]);
+                done = true;
+            }
+            if b > x1 {
+                out.put([x1, s[1], b - x1]);
+            }
+        }
+    }
+    if !done {
+        out.put([x, top, w]);
+    }
+    let mut merged: Vec<[Real; 3]> = Vec::new();
+    for s in &out {
+        let s = *s;
+        let m = merged.len();
+        if m > 0 && (*merged.at(m - 1))[1] == s[1] {
+            (*merged.at_mut(m - 1))[2] += s[2];
+        } else {
+            merged.put(s);
+        }
+    }
+    *sky = merged;
+    discard(out);
 }
