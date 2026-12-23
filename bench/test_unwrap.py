@@ -375,6 +375,13 @@ class Unwrap(unittest.TestCase):
         m = self.mesh("torus(0.5, 0.2) | unwrap()")
         self.assertAlmostEqual(max(max(u for u, v in m.uv), max(v for u, v in m.uv)), 1, delta=1e-5)
 
+    def test_bad_angle(self):
+        pipe = self.dir / "t.pipe"
+        pipe.write_text("p = sphere(1) | unwrap(angle=-45)\n")
+        r = subprocess.run([str(BOB), "eval", str(pipe)], capture_output=True, text=True, timeout=300)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unwrap", r.stdout + r.stderr)
+
     def test_bad_margin(self):
         pipe = self.dir / "t.pipe"
         pipe.write_text("p = sphere(1) | unwrap(margin=-1)\n")
