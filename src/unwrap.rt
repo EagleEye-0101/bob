@@ -904,7 +904,11 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
             k += 1;
         }
     }
-    let nloops = border(&tri0, seam, twin, loop_of)?;
+    let nloops = match border(&tri0, seam, twin, loop_of) {
+        Ok(n) => n,
+        // A cut that touches itself: cut the piece further instead.
+        Err(_) => return Ok(2),
+    };
     let chi = euler(&lt, &tri0, seam, twin, loc_of);
     if nloops == 1 && chi == 1 {
         // A disk: pin the farthest-apart pair first (LSCM's own choice), then
@@ -1603,28 +1607,47 @@ fn ring_simple(uvs: &Vec<V3>, ring: &Vec<u32>) -> bool {
     if m < 3 {
         return false;
     }
-    if m > 512 {
-        return true;
-    }
     for i in 0..m {
         let a = (*uvs.at((*ring.at(i)) as usize));
         let b = (*uvs.at((*ring.at((i + 1) % m)) as usize));
         if !(a.sub(b).len2() > rl(0.0)) {
             return false;
         }
-        let mut j = i + 2;
-        while j < m {
-            // The edges 0 and m - 1 meet at the walk's join.
-            if !(i == 0 && j == m - 1) {
-                let c = (*uvs.at((*ring.at(j)) as usize));
-                let d = (*uvs.at((*ring.at((j + 1) % m)) as usize));
-                if seg_meet(a, b, c, d) {
+    }
+    // Sweep in x: only edges whose x ranges meet can cross, so every ring is
+    // checked, long ones too, in about m log m plus the pairs that overlap.
+    let mut xs: Vec<u64> = room(m);
+    for i in 0..m {
+        let a = (*uvs.at((*ring.at(i)) as usize));
+        let b = (*uvs.at((*ring.at((i + 1) % m)) as usize));
+        xs.put(fkey(fmin(a.x, b.x)));
+    }
+    let ord = sort_order(&xs);
+    for oi in 0..ord.len() {
+        let i = (*ord.at(oi));
+        let a = (*uvs.at((*ring.at(i)) as usize));
+        let b = (*uvs.at((*ring.at((i + 1) % m)) as usize));
+        let xmax = fmax(a.x, b.x);
+        let mut oj = oi.plus(1);
+        let mut go = true;
+        while oj < ord.len() && go {
+            let j = (*ord.at(oj));
+            let c = (*uvs.at((*ring.at(j)) as usize));
+            let d = (*uvs.at((*ring.at((j + 1) % m)) as usize));
+            if fmin(c.x, d.x) > xmax {
+                go = false;
+            } else {
+                // Neighbours on the walk meet only where it joins them.
+                let near = if i > j { i - j } else { j - i };
+                if !(near == 1 || near == m - 1) && seg_meet(a, b, c, d) {
                     return false;
                 }
+                oj = oj.plus(1);
             }
-            j += 1;
         }
     }
+    discard(ord);
+    discard(xs);
     true
 }
 
