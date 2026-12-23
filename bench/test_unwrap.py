@@ -60,19 +60,19 @@ def tri_area(p, q, r):
     return 0.5 * (cr[0] ** 2 + cr[1] ** 2 + cr[2] ** 2) ** 0.5
 
 
-def tri_stretch(p, q, r, t):
-    """The largest-to-smallest scale of the 3D->UV map on one triangle."""
+def tri_svd(p, q, r, t):
+    """The two singular values (largest, smallest) of the 3D->UV map on one triangle."""
     e1 = [q[i] - p[i] for i in range(3)]
     l1 = math.sqrt(sum(c * c for c in e1))
     if l1 == 0:
-        return 1.0
+        return (1.0, 1.0)
     e1 = [c / l1 for c in e1]
     d = [r[i] - p[i] for i in range(3)]
     proj = sum(d[i] * e1[i] for i in range(3))
     e2 = [d[i] - proj * e1[i] for i in range(3)]
     l2 = math.sqrt(sum(c * c for c in e2))
     if l2 == 0:
-        return 1.0
+        return (1.0, 1.0)
     # In the triangle's plane: (0,0), (l1,0), (proj,l2). The UV map's Jacobian is
     # U * Q^-1, so its singular values are those of that 2x2 matrix.
     u1 = (t[1][0] - t[0][0], t[1][1] - t[0][1])
@@ -86,7 +86,23 @@ def tri_stretch(p, q, r, t):
     disc = max(0.0, tr * tr / 4 - dt)
     hi = math.sqrt(tr / 2 + math.sqrt(disc))
     lo = math.sqrt(max(1e-18, tr / 2 - math.sqrt(disc)))
+    return (hi, lo)
+
+
+def tri_stretch(p, q, r, t):
+    """The largest-to-smallest scale of the 3D->UV map on one triangle."""
+    hi, lo = tri_svd(p, q, r, t)
     return hi / lo
+
+
+def tri_dirichlet(p, q, r, t):
+    """Symmetric Dirichlet energy, scale normalized: 1 exactly at an isometry."""
+    hi, lo = tri_svd(p, q, r, t)
+    s = math.sqrt(hi * lo)
+    if s == 0:
+        return 1.0
+    a, b = hi / s, lo / s
+    return 0.25 * (a * a + b * b + 1 / (a * a) + 1 / (b * b))
 
 
 class Union:
@@ -355,6 +371,47 @@ class Unwrap(unittest.TestCase):
             self.assertLessEqual(p95, 1.5, f"{expr}: p95 stretch {p95}")
             self.assertLessEqual(vals[-1][0], 2.0, f"{expr}: max stretch {vals[-1][0]}")
 
+    def test_dirichlet(self):
+        # The scale-normalized symmetric Dirichlet energy stays near the
+        # isometry value 1: mean under 1.05 (OptCuts' loose bound is 1.05),
+        # p95 under 1.25.
+        for expr in ("torus(0.5, 0.2) | unwrap()", "sphere(1) | unwrap()"):
+            m = self.mesh(expr)
+            vals = []
+            for t in range(len(m.tris)):
+                p, q, r = m.pos_tri(t)
+                vals.append((tri_dirichlet(p, q, r, m.uv_tri(t)), tri_area(p, q, r)))
+            vals.sort()
+            tot = sum(a for _, a in vals)
+            acc, p95 = 0.0, vals[-1][0]
+            for e, a in vals:
+                acc += a
+                if acc >= 0.95 * tot:
+                    p95 = e
+                    break
+            mean = sum(e * a for e, a in vals) / tot
+            self.assertLessEqual(mean, 1.05, f"{expr}: mean Dirichlet {mean}")
+            self.assertLessEqual(p95, 1.25, f"{expr}: p95 Dirichlet {p95}")
+
+    def test_isometry_exact(self):
+        # Developable parts flatten exactly: a cylinder and a box are isometric.
+        for expr in ("cyl(0.5, 1) | unwrap()", "box(1, 1, 1) | unwrap()"):
+            m = self.mesh(expr)
+            vals = []
+            for t in range(len(m.tris)):
+                p, q, r = m.pos_tri(t)
+                vals.append((tri_stretch(p, q, r, m.uv_tri(t)), tri_area(p, q, r)))
+            vals.sort()
+            tot = sum(a for _, a in vals)
+            acc, p95 = 0.0, vals[-1][0]
+            for e, a in vals:
+                acc += a
+                if acc >= 0.95 * tot:
+                    p95 = e
+                    break
+            self.assertLessEqual(p95, 1.01, f"{expr}: p95 stretch {p95}")
+            self.assertLessEqual(vals[-1][0], 1.05, f"{expr}: max stretch {vals[-1][0]}")
+
     def test_margin_separates(self):
         m = self.mesh("box(1, 1, 1) | unwrap(margin=0.05)")
         charts, _ = m.charts()
@@ -393,7 +450,8 @@ class Unwrap(unittest.TestCase):
         self.assertAlmostEqual(gaps[0.05] / gaps[0.01], 5, delta=1.0)
 
     def test_no_overlap(self):
-        # No two islands overlap in UV space.
+        # No two triangles overlap in UV space - across islands and inside one
+        # (pairs that share a vertex are neighbours, not overlaps).
         def sat(t1, t2):
             for tri in (t1, t2):
                 for k in range(3):
@@ -406,22 +464,18 @@ class Unwrap(unittest.TestCase):
             return True
         for expr in ("torus(0.5, 0.2) | unwrap()", "sphere(1) | unwrap()", "box(1, 1, 1) | unwrap()"):
             m = self.mesh(expr)
-            charts, _ = m.charts()
-            of = {}
-            for ci, group in enumerate(charts):
-                for ti in group:
-                    of[ti] = ci
             n = len(m.tris)
             uvs = [m.uv_tri(t) for t in range(n)]
+            corners = [set(m.tris[t]) for t in range(n)]
             bbs = [(min(u for u, v in q), min(v for u, v in q), max(u for u, v in q), max(v for u, v in q)) for q in uvs]
             for i in range(n):
                 for j in range(i + 1, n):
-                    if of[i] == of[j]:
+                    if corners[i] & corners[j]:
                         continue
                     a, b = bbs[i], bbs[j]
                     if a[0] > b[2] or b[0] > a[2] or a[1] > b[3] or b[1] > a[3]:
                         continue
-                    self.assertFalse(sat(uvs[i], uvs[j]), f"{expr}: islands overlap at triangles {i} and {j}")
+                    self.assertFalse(sat(uvs[i], uvs[j]), f"{expr}: triangles {i} and {j} overlap")
 
     def test_bad_angle(self):
         pipe = self.dir / "t.pipe"
