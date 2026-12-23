@@ -412,6 +412,74 @@ class Unwrap(unittest.TestCase):
             self.assertLessEqual(p95, 1.01, f"{expr}: p95 stretch {p95}")
             self.assertLessEqual(vals[-1][0], 1.05, f"{expr}: max stretch {vals[-1][0]}")
 
+    def percentiles(self, m, fn, ps=(0.05, 0.5, 0.95)):
+        """Area-weighted percentiles (and mean, max) of a per-triangle value."""
+        vals = []
+        for t in range(len(m.tris)):
+            p, q, r = m.pos_tri(t)
+            vals.append((fn(p, q, r, m.uv_tri(t)), tri_area(p, q, r)))
+        vals.sort()
+        tot = sum(a for _, a in vals)
+        mean = sum(x * a for x, a in vals) / tot
+        out = {"mean": mean, "max": vals[-1][0]}
+        want = list(ps)
+        acc = 0.0
+        for x, a in vals:
+            acc += a
+            while want and acc >= want[0] * tot:
+                out[want.pop(0)] = x
+        return out
+
+    def test_density_within_an_island(self):
+        # Inside one island, every triangle still covers the same pixels per
+        # area, within the shape's gate. Production targets are 2.0 or less
+        # (xatlas on the same torus is 1.10); the remaining spread is the
+        # conformal distortion of a slitted chart, which a SLIM polish would
+        # reduce (roadmap). These gates are regression detectors.
+        for expr, gate in (("torus(0.5, 0.2) | unwrap()", 2.5), ("sphere(1) | unwrap()", 4.0)):
+            m = self.mesh(expr)
+            s = self.percentiles(m, lambda p, q, r, t: math.sqrt(abs(uv_area(*t)) / tri_area(p, q, r)))
+            self.assertLessEqual(s[0.95] / s[0.05], gate, f"{expr}: density p95/p05 {s[0.95] / s[0.05]}")
+
+    def test_symmetric_dirichlet(self):
+        # The scale-normalized symmetric Dirichlet energy: 1 is an isometry.
+        for expr in ("torus(0.5, 0.2) | unwrap()", "sphere(1) | unwrap()"):
+            m = self.mesh(expr)
+            s = self.percentiles(m, tri_dirichlet)
+            self.assertLessEqual(s["mean"], 1.05, f"{expr}: mean SD {s['mean']}")
+            self.assertLessEqual(s[0.95], 1.25, f"{expr}: p95 SD {s[0.95]}")
+
+    def test_seam_length(self):
+        # A seam is a 3D edge whose two sides carry different UV edges. Its
+        # length stays short next to all edges, and both sides are borders of
+        # their island - the cut is paired, not one-sided.
+        m = self.mesh("torus(0.5, 0.2) | unwrap()")
+        uv_edge = {}
+        for tri in m.tris:
+            for k in range(3):
+                a, b = tri[k], tri[(k + 1) % 3]
+                e = (min(a, b), max(a, b))
+                uv_edge[e] = uv_edge.get(e, 0) + 1
+        pos_edge = {}
+        for t, tri in enumerate(m.tris):
+            for k in range(3):
+                a, b = m.pos[tri[k]], m.pos[tri[(k + 1) % 3]]
+                pos_edge.setdefault((min(a, b), max(a, b)), []).append((tri[k], tri[(k + 1) % 3]))
+        seam = 0.0
+        all_len = 0.0
+        nseam = 0
+        for e, sides in pos_edge.items():
+            L = math.dist(e[0], e[1])
+            all_len += L * len(sides) / 2
+            if len(sides) == 2 and set(sides[0]) != set(sides[1]):
+                seam += L
+                nseam += 1
+                for (ia, ib) in sides:
+                    ue = (min(ia, ib), max(ia, ib))
+                    self.assertEqual(uv_edge.get(ue, 0), 1, "a seam side is shared by two triangles")
+        self.assertGreater(nseam, 0)
+        self.assertLessEqual(seam / all_len, 0.5, f"seams are {seam / all_len} of all edges")
+
     def test_margin_separates(self):
         m = self.mesh("box(1, 1, 1) | unwrap(margin=0.05)")
         charts, _ = m.charts()
