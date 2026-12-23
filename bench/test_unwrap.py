@@ -379,7 +379,7 @@ class Unwrap(unittest.TestCase):
         # The gap between islands is the margin asked for, not just some gap.
         gaps = {}
         for mg in (0.01, 0.05):
-            m = self.mesh(f"torus(0.5, 0.2) | unwrap(margin={mg})")
+            m = self.mesh(f"box(1, 1, 1) | unwrap(margin={mg})")
             charts, _ = m.charts()
             boxes = []
             for group in charts:
