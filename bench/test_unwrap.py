@@ -545,6 +545,27 @@ class Unwrap(unittest.TestCase):
                         continue
                     self.assertFalse(sat(uvs[i], uvs[j]), f"{expr}: triangles {i} and {j} overlap")
 
+    def test_scale_invariant(self):
+        # The same shape at another size gives the same UVs: every decision
+        # should be a ratio, not an absolute length.
+        a = self.check("sphere(1) | unwrap()")
+        b = self.check("sphere(7) | unwrap()")
+        ra = sorted(a)
+        rb = sorted(b)
+        self.assertEqual(len(ra), len(rb))
+        worst = max(max(abs(p[0] - q[0]), abs(p[1] - q[1])) for p, q in zip(ra, rb))
+        self.assertLess(worst, 1e-5, f"UVs differ by {worst} after scaling")
+
+    def test_rotation_invariant(self):
+        # A turn of the part turns nothing in UV space.
+        a = self.check("torus(0.5, 0.2) | unwrap()")
+        b = self.check("torus(0.5, 0.2) | rot(90, 0, 0) | unwrap()")
+        ra = sorted(a)
+        rb = sorted(b)
+        self.assertEqual(len(ra), len(rb))
+        worst = max(max(abs(p[0] - q[0]), abs(p[1] - q[1])) for p, q in zip(ra, rb))
+        self.assertLess(worst, 1e-5, f"UVs differ by {worst} after a turn")
+
     def test_bad_angle(self):
         pipe = self.dir / "t.pipe"
         pipe.write_text("p = sphere(1) | unwrap(angle=-45)\n")
