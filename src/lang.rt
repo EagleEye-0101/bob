@@ -3939,15 +3939,11 @@ impl Interp {
             }
             24 => {
                 let (angle, margin) = (a.num(1, w!("angle"), rl(45.0)), a.num(2, w!("margin"), rl(0.01)));
-                if angle >= rl(0.0) && angle <= rl(180.0) && margin >= rl(0.0) && !m.faces.is_empty() {
-                    let uv = unwrap(&m, angle, margin);
-                    if uv.is_empty() {
-                        a.fail(m!("unwrap: the margin leaves the pieces no room").fail(), ());
-                    }
-                    m.mat.set(None, uv);
-                } else {
-                    a.fail(m!("unwrap: needs a part, an angle from 0 to 180 and a margin from 0 on").fail(), ());
+                if !angle.is_finite() || !margin.is_finite() || margin < rl(0.0) || angle < rl(0.0) || angle > rl(180.0) {
+                    return Err(fail(st("unwrap: angle is 0 to 180 degrees, and margin 0 or more")));
                 }
+                let uv = unwrap(&m, angle, margin)?;
+                m.mat.set(None, uv);
                 m
             }
             25 => {
