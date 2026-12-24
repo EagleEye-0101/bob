@@ -223,8 +223,9 @@ The rest is for programs that ask for them.
 `--out` writes the last part, or, when parts are bound to a skeleton, all of the bound parts, in any
 format, and a warning names the parts it left out. `--scene` writes every part.
 
-An OBJ with UVs keeps them, through cuts, joins and poses and into the GLB. On any other mesh Bob
-lays photo textures on from six sides, so its own renders need no UVs; `tools/glb_uv.py` adds
+An OBJ with UVs keeps them, through cuts, joins and poses and into the GLB, and `unwrap()` makes
+UVs for any part (seams at its sharp edges, pieces packed into the unit square). On any other mesh
+Bob lays photo textures on from six sides, so its own renders need no UVs; `tools/glb_uv.py` adds
 matching UVs to a GLB, and the Blender add-on rebuilds the shaders.
 
 [`bob-fbx`](FBX.md), a separate download, also writes binary FBX with `--out file.fbx`: UVs, embedded maps,
