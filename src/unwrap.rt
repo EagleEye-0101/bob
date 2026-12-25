@@ -131,6 +131,7 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
     let mut corner_uv: Vec<V3> = filled(nt.times(3), V3::zero());
     let mut piece_of: Vec<u32> = filled(nt, NONE);
     let mut boxes: Vec<[Real; 5]> = Vec::new();
+    let mut members: Vec<Vec<u32>> = Vec::new();
     let mut todo: Vec<Vec<u32>> = tri_of;
     let mut steps = 0;
     while !todo.is_empty() {
@@ -155,6 +156,7 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
             // as the part's is.
             let k = (a3 / fmax(bbox[4], rl(1e-30))).sqrt();
             boxes.put([bbox[0], bbox[1], bbox[2] * k, bbox[3] * k, k]);
+            members.put(piece);
         } else if kind == 2 {
             // The map folded: cut the piece in two, or every triangle apart.
             let mut comps: Vec<Vec<u32>> = Vec::new();
@@ -193,6 +195,79 @@ pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
     }
     discard(loop_of);
     discard(loc_of);
+    // Turn each piece to its tightest box: a lone piece to the smallest square
+    // (the packer scales by the longest side), several pieces to the smallest
+    // area so their boxes pack without waste.
+    let single = boxes.len() == 1;
+    let mut pi = 0;
+    while pi < boxes.len() {
+        let mem = members.at(pi);
+        let pnf = mem.len();
+        let mut best_a = rl(0.0);
+        let mut best_v = if single {
+            box_side_at(&corner_uv, mem, pnf, rl(0.0))
+        } else {
+            box_area_at(&corner_uv, mem, pnf, rl(0.0))
+        };
+        let mut ang = rl(0.3926991);
+        let mut ai = 1;
+        while ai < 16 {
+            let v = if single {
+                box_side_at(&corner_uv, mem, pnf, ang)
+            } else {
+                box_area_at(&corner_uv, mem, pnf, ang)
+            };
+            if v < best_v {
+                best_v = v;
+                best_a = ang;
+            }
+            ang += rl(0.3926991);
+            ai += 1;
+        }
+        let mut step = rl(0.3926991);
+        let mut rr = 0;
+        while rr < 4 {
+            step = step * rl(0.5);
+            let lo = best_a - step;
+            let hi = best_a + step;
+            let al = if single {
+                box_side_at(&corner_uv, mem, pnf, lo)
+            } else {
+                box_area_at(&corner_uv, mem, pnf, lo)
+            };
+            let ah = if single {
+                box_side_at(&corner_uv, mem, pnf, hi)
+            } else {
+                box_area_at(&corner_uv, mem, pnf, hi)
+            };
+            if al < best_v && al <= ah {
+                best_v = al;
+                best_a = lo;
+            } else if ah < best_v {
+                best_v = ah;
+                best_a = hi;
+            }
+            rr += 1;
+        }
+        if best_a != rl(0.0) {
+            let ca = best_a.cos();
+            let sa = best_a.sin();
+            for t in mem {
+                let ti = *t as usize;
+                let mut k = 0;
+                while k < 3 {
+                    let p = (*corner_uv.at(ti.times(3).plus(k)));
+                    (*corner_uv.at_mut(ti.times(3).plus(k))) = v3(p.x * ca - p.y * sa, p.x * sa + p.y * ca, rl(1.0));
+                    k += 1;
+                }
+            }
+        }
+        let mm = piece_box(mem, &corner_uv, pnf);
+        let k = (*boxes.at(pi))[4];
+        (*boxes.at_mut(pi)) = [mm[0], mm[1], (mm[2] - mm[0]) * k, (mm[3] - mm[1]) * k, k];
+        pi += 1;
+    }
+    discard(members);
     let (off, scale) = pack(&boxes, margin);
     // Out as uv.rt keeps them: the points of each triangle, then its UVs.
     let mut out: Vec<V3> = room(nt.times(6));
@@ -1029,6 +1104,16 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
         }
         // A map that stretches the surface too much is cut further, not kept.
         if got && best <= rl(8.0) {
+            // Even out texel density a little: local coordinate descent on the
+            // conformal energy plus a small area-distortion penalty, with two
+            // border vertices held to keep translation, rotation and scale.
+            // The pins are chosen by ring position only, never by a distance
+            // comparison that a move could tie-break differently.
+            let pin0 = *ring.at(0) as usize;
+            let pin1 = *ring.at(n / 2) as usize;
+            if pin0 != pin1 {
+                polish_piece(&lt, &pos, &adj, &mut uvs, pin0, pin1);
+            }
             // The piece's UVs out, corner by corner.
             for f in 0..nf {
                 let t = (*tri0.at(f)) as usize;
@@ -1039,50 +1124,6 @@ fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Ve
                     let p = qs[k];
                     (*corner_uv.at_mut(t.times(3).plus(k))) = v3(p.x, p.y, rl(1.0));
                     k += 1;
-                }
-            }
-            // Turn the piece to its tightest box: the packing pays for the box.
-            let mut best_a = rl(0.0);
-            let mut best_box = box_area_at(corner_uv, &tri0, nf, rl(0.0));
-            let mut ang = rl(0.3926991);
-            let mut ai = 1;
-            while ai < 16 {
-                let area = box_area_at(corner_uv, &tri0, nf, ang);
-                if area < best_box {
-                    best_box = area;
-                    best_a = ang;
-                }
-                ang += rl(0.3926991);
-                ai += 1;
-            }
-            let mut step = rl(0.3926991);
-            let mut rr = 0;
-            while rr < 4 {
-                step = step * rl(0.5);
-                let lo = best_a - step;
-                let hi = best_a + step;
-                let al = box_area_at(corner_uv, &tri0, nf, lo);
-                let ah = box_area_at(corner_uv, &tri0, nf, hi);
-                if al < best_box && al <= ah {
-                    best_box = al;
-                    best_a = lo;
-                } else if ah < best_box {
-                    best_box = ah;
-                    best_a = hi;
-                }
-                rr += 1;
-            }
-            if best_a != rl(0.0) {
-                let ca = best_a.cos();
-                let sa = best_a.sin();
-                for f in 0..nf {
-                    let t = (*tri0.at(f)) as usize;
-                    let mut k = 0;
-                    while k < 3 {
-                        let p = (*corner_uv.at(t.times(3).plus(k)));
-                        (*corner_uv.at_mut(t.times(3).plus(k))) = v3(p.x * ca - p.y * sa, p.x * sa + p.y * ca, rl(1.0));
-                        k += 1;
-                    }
                 }
             }
             let mm = piece_box(&tri0, corner_uv, nf);
@@ -1561,6 +1602,34 @@ fn box_area_at(corner_uv: &Vec<V3>, tri0: &Vec<u32>, nf: usize, ang: Real) -> Re
     (x1 - x0) * (y1 - y0)
 }
 
+/// The side of the square that holds the piece's box when its UVs are turned by
+/// `ang`: the packer scales the whole layout by its longest side, so turning a
+/// lone piece to the smallest square keeps more of the unit square for texels.
+#[inline(never)]
+fn box_side_at(corner_uv: &Vec<V3>, tri0: &Vec<u32>, nf: usize, ang: Real) -> Real {
+    let ca = ang.cos();
+    let sa = ang.sin();
+    let mut x0 = rl(1e300);
+    let mut y0 = rl(1e300);
+    let mut x1 = rl(-1e300);
+    let mut y1 = rl(-1e300);
+    for f in 0..nf {
+        let t = (*tri0.at(f)) as usize;
+        let mut k = 0;
+        while k < 3 {
+            let p = (*corner_uv.at(t.times(3).plus(k)));
+            let qx = p.x * ca - p.y * sa;
+            let qy = p.x * sa + p.y * ca;
+            x0 = fmin(x0, qx);
+            y0 = fmin(y0, qy);
+            x1 = fmax(x1, qx);
+            y1 = fmax(y1, qy);
+            k += 1;
+        }
+    }
+    fmax(x1 - x0, y1 - y0)
+}
+
 /// The box of the piece's UVs [min x, min y, max x, max y] and its signed
 /// area, corner by corner.
 #[inline(never)]
@@ -1610,6 +1679,171 @@ fn density_cv(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, uvs: &Vec<V3>) -> Real {
     let mean = s1 / w;
     let var = fmax(s2 / w - mean * mean, rl(0.0));
     var.sqrt() / mean
+}
+
+/// Equalizes texel density a little at a small cost in shear: a few Gauss-Seidel
+/// sweeps of local coordinate descent on the conformal energy plus a weight on
+/// the squared area distortion. Each vertex solves a 2x2 system; two border
+/// vertices stay pinned to keep translation, rotation and scale.
+#[inline(never)]
+fn polish_piece(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, adj: &Vec<Vec<u32>>, uvs: &mut Vec<V3>, pin0: usize, pin1: usize) {
+    let n = pos.len();
+    let nf = lt.len();
+    if n < 3 || nf < 1 {
+        return;
+    }
+    // Per triangle: the edge opposite each corner in its local 2D frame, the
+    // conformal scale 1/sqrt(2 area), and its 3D area.
+    let mut ex: Vec<Real> = room(nf.times(3));
+    let mut ey: Vec<Real> = room(nf.times(3));
+    let mut ss: Vec<Real> = room(nf);
+    let mut a3: Vec<Real> = room(nf);
+    let mut tri_total = rl(0.0);
+    for t in 0..nf {
+        let c = *lt.at(t);
+        let (p0, p1, p2) = ((*pos.at(c[0] as usize)), (*pos.at(c[1] as usize)), (*pos.at(c[2] as usize)));
+        let e1 = p1.sub(p0);
+        let e2 = p2.sub(p0);
+        let x1 = e1.len();
+        let x2 = e2.dot(e1) / x1;
+        let y2 = (fmax(e2.len2() - x2 * x2, rl(0.0))).sqrt();
+        let area = x1 * y2 * rl(0.5);
+        if !(x1 > rl(0.0)) || !(y2 > rl(0.0)) || !(area > rl(0.0)) || !area.is_finite() {
+            return;
+        }
+        a3.put(area);
+        ss.put(rl(1.0) / (rl(2.0) * area).sqrt());
+        tri_total += area;
+        let base = t.times(3);
+        ex.put(x2 - x1);
+        ey.put(y2);
+        ex.put(-x2);
+        ey.put(-y2);
+        ex.put(x1);
+        ey.put(rl(0.0));
+    }
+    // Rescale the piece so the mean texel density is 1 (uv area == 3d area);
+    // the energy is then dimensionless and does not depend on the part's size.
+    let mut uv_area = rl(0.0);
+    for t in 0..nf {
+        let c = *lt.at(t);
+        let (q0, q1, q2) = ((*uvs.at(c[0] as usize)), (*uvs.at(c[1] as usize)), (*uvs.at(c[2] as usize)));
+        uv_area += ((q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y)) * rl(0.5);
+    }
+    if !(uv_area > rl(0.0)) || !(tri_total > rl(0.0)) {
+        return;
+    }
+    let scale = (uv_area / tri_total).sqrt();
+    if !(scale > rl(0.0)) || !scale.is_finite() {
+        return;
+    }
+    let inv = rl(1.0) / scale;
+    for v in 0..n {
+        let q = *uvs.at(v);
+        (*uvs.at_mut(v)) = v3(q.x * inv, q.y * inv, rl(0.0));
+    }
+    let wd = rl(0.2);
+    let mut sweep = 0;
+    while sweep < 30 {
+        let mut v = 0;
+        while v < n {
+            if v != pin0 && v != pin1 {
+                let (mut h00, mut h01, mut h11) = (rl(1e-14), rl(0.0), rl(1e-14));
+                let (mut g0, mut g1) = (rl(0.0), rl(0.0));
+                for hh in adj.at(v) {
+                    let h = *hh as usize;
+                    let t = h / 3;
+                    let k = h % 3;
+                    let c = *lt.at(t);
+                    let st = (*ss.at(t));
+                    // Conformal energy rows of this triangle, from current uv.
+                    let mut r0 = rl(0.0);
+                    let mut r1 = rl(0.0);
+                    let mut j = 0;
+                    while j < 3 {
+                        let u = *uvs.at(c[j] as usize);
+                        let e = t.times(3).plus(j);
+                        let exj = *ex.at(e);
+                        let eyj = *ey.at(e);
+                        r0 += rl(-1.0) * eyj * u.x - exj * u.y;
+                        r1 += exj * u.x - eyj * u.y;
+                        j += 1;
+                    }
+                    r0 = r0 * st;
+                    r1 = r1 * st;
+                    let tk = t.times(3).plus(k);
+                    let exk = *ex.at(tk);
+                    let eyk = *ey.at(tk);
+                    let e2 = exk * exk + eyk * eyk;
+                    let s2 = st * st;
+                    h00 += rl(2.0) * s2 * e2;
+                    h11 += rl(2.0) * s2 * e2;
+                    g0 += rl(2.0) * st * (rl(-1.0) * eyk * r0 + exk * r1);
+                    g1 += rl(2.0) * st * (rl(-1.0) * exk * r0 - eyk * r1);
+                    // Area-distortion term, normalized by the target area.
+                    let ka = c[(k + 1) % 3] as usize;
+                    let kb = c[(k + 2) % 3] as usize;
+                    let qv = *uvs.at(v);
+                    let qa = *uvs.at(ka);
+                    let qb = *uvs.at(kb);
+                    let at3 = *a3.at(t);
+                    let ar = ((qa.x - qv.x) * (qb.y - qv.y) - (qb.x - qv.x) * (qa.y - qv.y)) * rl(0.5);
+                    let res = ar / at3 - rl(1.0);
+                    let dx = qb.x - qa.x;
+                    let dy = qb.y - qa.y;
+                    let gx = rl(-0.5) * dy;
+                    let gy = rl(0.5) * dx;
+                    g0 += rl(2.0) * wd * res * gx;
+                    g1 += rl(2.0) * wd * res * gy;
+                    let inva = rl(2.0) * wd / at3;
+                    h00 += inva * gx * gx;
+                    h01 += inva * gx * gy;
+                    h11 += inva * gy * gy;
+                }
+                let dh = h00 * h11 - h01 * h01;
+                if dh > rl(0.0) {
+                    let dx = (rl(-1.0) * g0 * h11 + g1 * h01) / dh;
+                    let dy = (rl(-1.0) * g1 * h00 + g0 * h01) / dh;
+                    if dx.is_finite() && dy.is_finite() {
+                        let old = *uvs.at(v);
+                        let mut frac = rl(1.0);
+                        let mut done = false;
+                        while frac > rl(0.01) && !done {
+                            let nx = old.x + frac * dx;
+                            let ny = old.y + frac * dy;
+                            let mut ok = true;
+                            for hh in adj.at(v) {
+                                let h = *hh as usize;
+                                let t = h / 3;
+                                let k = h % 3;
+                                let c = *lt.at(t);
+                                let qa = *uvs.at(c[(k + 1) % 3] as usize);
+                                let qb = *uvs.at(c[(k + 2) % 3] as usize);
+                                let ar = (qa.x - nx) * (qb.y - ny) - (qb.x - nx) * (qa.y - ny);
+                                if !(ar > (*a3.at(t)) * rl(2e-12)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                (*uvs.at_mut(v)) = v3(nx, ny, rl(0.0));
+                                done = true;
+                            } else {
+                                frac = frac * rl(0.5);
+                            }
+                        }
+                    }
+                }
+            }
+            v = v.plus(1);
+        }
+        sweep += 1;
+    }
+    // Back to the map's own scale.
+    for v in 0..n {
+        let q = *uvs.at(v);
+        (*uvs.at_mut(v)) = v3(q.x * scale, q.y * scale, rl(0.0));
+    }
 }
 
 /// The worst shear on the piece: the largest ratio of the biggest to the
