@@ -250,11 +250,22 @@ class Unwrap(unittest.TestCase):
         self.assertLess(worst, 1e-6, f"UVs differ by {worst} after a move")
 
     def test_geometry_unchanged(self):
-        # unwrap only adds UVs: every triangle is where it was.
-        def triangles(expr):
+        # unwrap only adds UVs: every face is where it was. How a cap is cut into triangles may
+        # differ (without UVs they are made even), so by normal: the points there, and the area.
+        def faces(expr):
             m = self.mesh(expr)
-            return sorted(tuple(sorted(tuple(round(c, 9) for c in m.pos[i]) for i in tri)) for tri in m.tris)
-        self.assertEqual(triangles("cyl(0.5, 1)"), triangles("cyl(0.5, 1) | unwrap()"))
+            out = {}
+            for tri in m.tris:
+                a, b, c = (m.pos[i] for i in tri)
+                u, v = ([q[k] - a[k] for k in range(3)] for q in (b, c))
+                n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+                size = math.sqrt(sum(x * x for x in n))
+                points, area = out.setdefault(tuple(round(x / size, 4) + 0.0 for x in n), (set(), []))
+                points.update(tuple(round(x, 6) + 0.0 for x in p) for p in (a, b, c))
+                area.append(size / 2)
+            return {n: (points, round(sum(area), 6)) for n, (points, area) in out.items()}
+        for expr in ("cyl(0.5, 1)", "box(1, 2, 3)", "sphere(1)"):
+            self.assertEqual(faces(expr), faces(expr + " | unwrap()"))
 
     def test_islands_are_disks(self):
         # Every UV island is a disk: one face, V - E + F = 1, and one border loop.
